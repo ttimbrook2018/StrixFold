@@ -1,8 +1,17 @@
-//! R5-A loop-adapter admission (PR 1: configuration only).
-//! The full export loader and reference math land in PR 2; until the recurrent path exists,
-//! Model.open refuses a valid depth-2 configuration with error.LoopNotImplemented rather than
-//! silently running stock. Depth 1 is the stock path and adds nothing to the plan identity.
+//! R5-A loop-adapter admission (PR 1: configuration; PR 2: host loader and reference math).
+//! Until the recurrent path exists, Model.open refuses a valid depth-2 configuration with
+//! error.LoopNotImplemented rather than silently running stock. Depth 1 is the stock path and
+//! adds nothing to the plan identity.
 const std = @import("std");
+
+pub const host = @import("loop_adapter_host.zig");
+pub const reference = @import("loop_reference.zig");
+pub const Dims = host.Dims;
+pub const Site = host.Site;
+pub const Meta = host.Meta;
+pub const Slice = host.Slice;
+pub const HostAdapter = host.HostAdapter;
+pub const digestOf = host.digestOf;
 
 pub const Mode = enum(u8) { stock, zero, r5a };
 pub const CdRef = enum(u8) { prev, first };
@@ -262,4 +271,8 @@ test "adapter admission checks the four required files before loading" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "core/adapter.safetensors", .data = "c" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "coda/adapter.safetensors", .data = "d" });
     try checkAdapterFiles(std.testing.allocator, std.testing.io, dir);
+}
+
+test {
+    _ = @import("loop_adapter_host_test.zig");
 }
