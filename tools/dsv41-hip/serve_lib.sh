@@ -16,8 +16,26 @@ serve_load() {
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
   local v
+  # the loop adapter settings (PR 1): empty means the engine's default (depth 1 stock), and nothing leaks into the
+  # rank's env -i environment unless it is set here; LOOP_* names match loop_adapter.zig
+  LOOP_DEPTH=${LOOP_DEPTH:-} LOOP_ADAPTER=${LOOP_ADAPTER:-} LOOP_ZERO=${LOOP_ZERO:-}
+  LOOP_CD_OMEGA=${LOOP_CD_OMEGA:-} LOOP_CD_REF=${LOOP_CD_REF:-}
   # in this order: a path may name one expanded before it ($BUNDLE)
-  for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT; do eval "$v=\"${!v}\""; done
+  for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT LOOP_ADAPTER; do eval "$v=\"${!v}\""; done
+  case ${LOOP_DEPTH:-1} in 1|2) ;; *) die "LOOP_DEPTH must be 1 (stock) or 2 (the R5-A loop path), not $LOOP_DEPTH";; esac
+  case ${LOOP_ZERO:-0} in 0|1) ;; *) die "LOOP_ZERO must be 0 or 1, not $LOOP_ZERO";; esac
+  if [ -n "$LOOP_CD_OMEGA" ]; then
+    [[ $LOOP_CD_OMEGA =~ ^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$ ]] &&
+      awk -v x="$LOOP_CD_OMEGA" 'BEGIN { exit !(x == x && x <= 3.4028235e38 && x >= -3.4028235e38) }' ||
+      die "LOOP_CD_OMEGA must be a finite number (0: off, the default), not $LOOP_CD_OMEGA"
+  fi
+  if [ -n "$LOOP_CD_REF" ]; then
+    case ${LOOP_CD_REF,,} in prev|first) ;; *) die "LOOP_CD_REF must be prev (the default) or first, not $LOOP_CD_REF";; esac
+  fi
+  if [ "${LOOP_DEPTH:-1}" = 1 ]; then
+    { [ -z "$LOOP_CD_OMEGA" ] || awk -v x="$LOOP_CD_OMEGA" 'BEGIN { exit !(x == 0) }'; } &&
+      [ -z "$LOOP_CD_REF" ] || die "LoopCD (LOOP_CD_OMEGA or LOOP_CD_REF) needs LOOP_DEPTH=2"
+  fi
   PROMPT_DISK_GIB=${PROMPT_DISK_GIB:-0}
   [ -n "${PROMPT_DISK_DIR:-}" ] && eval "PROMPT_DISK_DIR=\"$PROMPT_DISK_DIR\""
   # the image settings serve.conf describes and TEST_FAULT (TF_DS_TEST_FAULT, recovery tests); empty when not set
@@ -122,6 +140,7 @@ serve_check() {
            "$BIN/tensorfold-native" "$BIN/tf-dsv41-lanes" "$BUNDLE/inputs_manifest.json" "$DEPLOY_DIR/DEPLOY.json"; do
     [ -e "$f" ] || die "rank $RANK: missing $f"
   done
+  serve_loop_check
   local sum
   if [ "$MODALITIES" = text_image ]; then
     local bias=$DS_KIT/vision/gate_bias_vl.safetensors
@@ -174,6 +193,18 @@ PY
   return 0
 }
 
+# serve_loop_check: depth 2's adapter export is complete (loop_adapter.zig checks the same files again before any
+# allocation); depth 1 and LOOP_ZERO=1 read no adapter.
+serve_loop_check() {
+  if [ "${LOOP_DEPTH:-1}" = 2 ] && [ "${LOOP_ZERO:-0}" = 0 ]; then
+    [ -n "$LOOP_ADAPTER" ] || die "rank $RANK: LOOP_DEPTH=2 needs LOOP_ADAPTER (or LOOP_ZERO=1 for the zero-entry schedule)"
+    local f
+    for f in loop.json entry.safetensors core/adapter.safetensors coda/adapter.safetensors; do
+      [ -f "$LOOP_ADAPTER/$f" ] || die "rank $RANK: LOOP_ADAPTER $LOOP_ADAPTER lacks $f"
+    done
+  fi
+}
+
 # serve_rdma_check (TRANSPORT=rdma): this rank's device, port, GID, memlock and uverbs (rdma_check.py). The slab the
 # proxy registers is 2 x 8 slots x COLL_SLOT_KIB (the engine's TF_COLL_SLOTS default); memlock must hold at least
 # that, and 256 MiB.
@@ -205,6 +236,12 @@ serve_env() {
     TF_COLL_STRIPE_MIB="$COLL_STRIPE_MIB" TF_COLL_RTO_MIN_US="$COLL_RTO_MIN_US" TF_COLL_PROGRESS_MS="$COLL_PROGRESS_MS"
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
+  # the loop adapter settings, both ranks alike (the handshake's plan compares them): nothing when unset, depth 1 stock
+  [ -n "$LOOP_DEPTH" ] && SERVE_ENV+=(LOOP_DEPTH="$LOOP_DEPTH")
+  [ -n "$LOOP_ADAPTER" ] && SERVE_ENV+=(LOOP_ADAPTER="$LOOP_ADAPTER")
+  [ -n "$LOOP_ZERO" ] && SERVE_ENV+=(LOOP_ZERO="$LOOP_ZERO")
+  [ -n "$LOOP_CD_OMEGA" ] && SERVE_ENV+=(LOOP_CD_OMEGA="$LOOP_CD_OMEGA")
+  [ -n "$LOOP_CD_REF" ] && SERVE_ENV+=(LOOP_CD_REF="$LOOP_CD_REF")
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")

@@ -8,6 +8,7 @@
 const std = @import("std");
 const gpu = @import("gpu");
 const Config = @import("config.zig").Config;
+const loop_adapter = @import("loop_adapter.zig");
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
@@ -142,6 +143,7 @@ pub const Options = struct {
     open_coll: ?coll.Open = null, // the collectives' transport (HIP: w-link's TCP; null on CUDA: NCCL over the links)
     hip_kit: ?[]const u8 = null, // HIP: the AMD kit (manifest.json); null: kit_dir/hip
     disk: bool = false, // sf-disk on (disk.zig): the handshake's plan says " disk=1", so both ranks must agree
+    loop: ?loop_adapter.Options = null, // LOOP_*: null: parse the environment once (loop_adapter.Options.fromEnv)
 };
 
 pub const Model = struct {
@@ -246,6 +248,9 @@ pub const Model = struct {
     clk_rounds: u64 = 0,
     t_forward: u64 = 0,
     t_absorb: u64 = 0,
+    // the loop configuration (loop_adapter.zig): depth 1 is stock and adds nothing to the plan; depth 2's identity
+    // carries its mode, adapter and LoopCD settings so both ranks and sf-disk's namespace agree
+    loop: loop_adapter.Options = .{},
     // sf-disk's identity (disk.zig): the handshake's plan text and the inputs beyond the bundle
     plan_text: []const u8 = "",
     kit_dir: []const u8 = "",
@@ -264,10 +269,19 @@ pub const Model = struct {
         if (o.prefetch and gpu.backend != .hip and !gpu.features.l2_prefetch) return error.NoL2Prefetch;
         if (o.modalities == .text_image and !gpu.features.vision) return error.VisionUnsupported;
         if (o.image_rows < image_rows_min or o.image_rows > image_rows_max) return error.BadImageTokens;
+        // the loop configuration, before any model/adapter allocation: depth 1 stays the stock path; a valid
+        // depth 2 is admitted only as far as its identity here, and is refused until the recurrent path lands
+        const loop_cfg = o.loop orelse try loop_adapter.Options.fromEnv();
+        const env_world = if (std.c.getenv("TF_TP_WORLD")) |v| std.mem.span(v) else null;
+        try loop_adapter.validateTopology(loop_cfg, o.rank, o.world, env_world);
+        const loop_mode = try loop_cfg.mode();
+        if (loop_mode == .r5a) try loop_adapter.checkAdapterFiles(gpa, io, loop_cfg.adapterDir().?);
+        if (loop_mode != .stock) return error.LoopNotImplemented;
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = undefined;
         m.gpa = gpa;
+        m.loop = loop_cfg;
         m.aux_which = tri_aux.Which.triton;
         m.aux = .{};
         m.dk = null;
@@ -680,6 +694,7 @@ pub const Model = struct {
             .edit = m.edit_id,
             .hc_inline = tri_hc.inline_mix,
             .image_rows = o.image_rows,
+            .loop = m.loop,
         });
         return id;
     }
@@ -710,6 +725,7 @@ pub const Model = struct {
         edit: []const u8 = "", // TF_DS_EDIT's file by its hash: " edit=<16 hex>" at the end, only when set
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
         image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
+        loop: loop_adapter.Options = .{}, // " loop=..." last: nothing at depth 1, so the stock text is unchanged
     };
 
     /// The handshake's plan text (identity), in `buf`.
@@ -718,12 +734,15 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}", .{
+        var lb: [160]u8 = undefined;
+        const lp = try p.loop.planSuffix(&lb);
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
+            lp,
         });
     }
 
@@ -1501,6 +1520,71 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     p.edit = "";
     try std.testing.expectEqualStrings(stock ++ " image_tokens=32768", try Model.planText(&buf, p));
     try std.testing.expect(!@hasField(Options, "disk") or (Options{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = .{ 0, 0, 0, 0 }, .port = 0 }).disk == false);
+}
+
+test "loop depth 1 keeps the stock plan and sf-disk identity; depth 2 names its mode, adapter and LoopCD" {
+    const di = @import("disk_identity.zig");
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    const stock = "drafts=true engram=true graphs=false pool=8192 streams=1 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+        std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
+        " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=true";
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false };
+    var stock_buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(stock, try Model.planText(&stock_buf, p));
+    // depth 1 is stock even when the depth-2 settings are present: no loop token, no file read, no schedule change
+    var d1_buf: [512]u8 = undefined;
+    p.loop = .{ .depth = 1, .dir = "/exports/r5a-000300", .zero = true };
+    try std.testing.expectEqualStrings(stock, try Model.planText(&d1_buf, p));
+    var zero_buf: [512]u8 = undefined;
+    p.loop = .{ .depth = 2, .zero = true, .dir = "/exports/ignored-by-zero" };
+    const zero = try Model.planText(&zero_buf, p);
+    try std.testing.expectEqualStrings(stock ++ " loop=2 loop_mode=zero", zero);
+    var r5a_buf: [512]u8 = undefined;
+    var want_buf: [512]u8 = undefined;
+    p.loop = .{ .depth = 2, .dir = "/exports/r5a-000300", .cd_omega = 0.3, .cd_ref = .first };
+    const r5a = try Model.planText(&r5a_buf, p);
+    const adapter = std.hash.Wyhash.hash(0, "/exports/r5a-000300");
+    const omega = @as(u32, @bitCast(@as(f32, 0.3)));
+    const want = try std.fmt.bufPrint(&want_buf, "{s} loop=2 loop_mode=r5a loop_adapter={x:0>16} loop_cd={x:0>8}/first", .{ stock, adapter, omega });
+    try std.testing.expectEqualStrings(want, r5a);
+    p.loop = .{ .depth = 2 };
+    try std.testing.expectError(error.LoopNeedsAdapter, Model.planText(&r5a_buf, p));
+    p.loop = .{ .depth = 1, .dir = "/exports/r5a-000300", .zero = true };
+    // sf-disk's namespace and chain seed: depth 1 is byte-identical to stock; the depth-2 modes differ from it and
+    // from each other, and each new token survives tokenization into plan.* lines
+    const a = std.testing.allocator;
+    var parts: di.Parts = .{ .rank = 1, .world = 2, .deploy = "70cfb8c", .bundle = "c178a012", .kit_sha256 = "k", .hip_runtime = 1, .arch = "gfx1151", .plan = stock, .engram = "none", .token_map = "none", .ds_kit = "d", .window = 128, .snap_bytes = 1, .planes = "" };
+    const id_stock = try di.identityText(a, parts);
+    defer a.free(id_stock);
+    const seed_stock = try di.seedText(a, parts);
+    defer a.free(seed_stock);
+    parts.plan = try Model.planText(&d1_buf, p);
+    const id_d1 = try di.identityText(a, parts);
+    defer a.free(id_d1);
+    const seed_d1 = try di.seedText(a, parts);
+    defer a.free(seed_d1);
+    try std.testing.expectEqualStrings(id_stock, id_d1);
+    try std.testing.expectEqualStrings(seed_stock, seed_d1);
+    parts.plan = zero;
+    const id_zero = try di.identityText(a, parts);
+    defer a.free(id_zero);
+    const seed_zero = try di.seedText(a, parts);
+    defer a.free(seed_zero);
+    try std.testing.expect(!std.mem.eql(u8, id_stock, id_zero));
+    try std.testing.expect(!std.mem.eql(u8, seed_stock, seed_zero));
+    try std.testing.expect(std.mem.indexOf(u8, id_zero, "\nplan.loop=2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, id_zero, "\nplan.loop_mode=zero\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seed_zero, "\nplan.loop=2\n") != null);
+    parts.plan = r5a;
+    const id_r5a = try di.identityText(a, parts);
+    defer a.free(id_r5a);
+    const seed_r5a = try di.seedText(a, parts);
+    defer a.free(seed_r5a);
+    try std.testing.expect(!std.mem.eql(u8, id_zero, id_r5a));
+    try std.testing.expect(!std.mem.eql(u8, seed_zero, seed_r5a));
+    try std.testing.expect(std.mem.indexOf(u8, id_r5a, "\nplan.loop_adapter=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, id_r5a, "\nplan.loop_cd=") != null);
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

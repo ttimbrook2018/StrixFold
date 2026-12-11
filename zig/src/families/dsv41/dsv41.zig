@@ -51,6 +51,7 @@ pub const draft = @import("draft.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
 pub const sampling = @import("sampling.zig");
 pub const model = @import("model.zig");
+pub const loop_adapter = @import("loop_adapter.zig");
 pub const lanes = @import("lanes.zig");
 pub const stop_marker = @import("stop_marker.zig");
 pub const pair_exit = @import("pair_exit.zig");
@@ -109,6 +110,7 @@ test {
     refAll(scheduler_costs);
     refAll(sampling);
     refAll(model);
+    refAll(loop_adapter);
     refAll(lanes);
     refAll(stop_marker);
     refAll(pair_exit);

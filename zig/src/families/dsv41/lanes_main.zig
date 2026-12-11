@@ -145,6 +145,9 @@ pub fn main(init: std.process.Init) !u8 {
     o.arena_bytes = (arena_gib orelse 0) << 30; // (0: the arena grows as the buffers ask)
     o.phase_timer = phases; // (in the pair handshake: a timed chunk runs its halves apart)
     o.disk = dsv41.disk.wanted(o.world); // sf-disk (TF_DS_PROMPT_DISK_*; both ranks alike: the handshake checks it)
+    o.loop = try dsv41.loop_adapter.Options.fromEnv();
+    const loop_env_world = if (std.c.getenv("TF_TP_WORLD")) |v| std.mem.span(v) else null;
+    try dsv41.loop_adapter.validateTopology(o.loop.?, o.rank, o.world, loop_env_world);
 
     var out_buf: [1 << 14]u8 = undefined;
     var out = std.Io.File.stdout().writer(io, &out_buf);
