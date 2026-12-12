@@ -341,7 +341,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.LoopCdNeedsDepth2 => "LoopCD (LOOP_CD_OMEGA or LOOP_CD_REF) is a LOOP_DEPTH=2 setting: unset it at depth 1",
         error.BadLoopCdOmega => "LOOP_CD_OMEGA is a finite float (0: LoopCD off, the default; the reference uses 0.3 at depth 2)",
         error.BadLoopCdRef => "LOOP_CD_REF is prev (the default) or first",
-        error.LoopNotImplemented => "LOOP_DEPTH=2 decode/verify is not implemented yet (PR 6); depth-2 prefill runs, but generation needs LOOP_DEPTH=1",
+        error.LoopNotImplemented => "this LOOP_DEPTH=2 path is not implemented",
         error.NotPortedYet => "this request reaches a path the port does not have yet (the engine's log names its site)",
         error.NeedsTopK => "sampling with top_k off (the nucleus over the whole vocabulary) is not ported yet: send top_k from 1 to 56, or temperature 0",
         error.TooManyCandidates => "top_k above 56 is beyond this engine's sampler (top_k + 8 candidates, at most 64): send top_k from 1 to 56",
