@@ -25,6 +25,10 @@
  * loop.entry_out: out = bf16(af + tanh(gs) * (s_hat - af) + gm * delta), torch's evaluation order, with
  * delta = sum_{c<128} fmaf(mid[c], B[c][n]) in c order and s_hat = (s/rs)*q. Grid (rows*hc, ceil(D/256)), 256
  * threads; out never aliases anchor or s.
+ *
+ * loop.cd: LoopCD-Hidden (PR 7), one 128-thread block per row-stream. pushed = fmaf(omega, final - ref, final);
+ * scale = rms(final)/rms(pushed); out = bf16(pushed * scale). The two sums use the entry kernel's 128-thread
+ * xor/wave order. out may alias final; ref must stay separate.
  */
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
@@ -217,6 +221,35 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_loop_entry_out(const tf_
     const float t3 = __fadd_rn(a, t2);
     const float t4 = __fmul_rn(gm[(int64_t)j * D + n], delta);
     out[row * D + n] = tf_ds_loop_bf16_round(__fadd_rn(t3, t4));
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_ds_loop_cd(const tf_ds_loop_bf16* final,
+                                                                  const tf_ds_loop_bf16* reference,
+                                                                  tf_ds_loop_bf16* out, float omega,
+                                                                  int32_t RS, int32_t D) {
+    __shared__ float pushed[TF_DS_LOOP_MAX_D];
+    __shared__ float red[4];
+    (void)RS;
+    const int64_t row = blockIdx.x;
+    const int32_t tid = threadIdx.x;
+    const tf_ds_loop_bf16* fr = final + row * D;
+    const tf_ds_loop_bf16* rr = reference + row * D;
+    tf_ds_loop_bf16* orow = out + row * D;
+    float sf = 0.0f, sp = 0.0f;
+    for (int32_t k = tid; k < D; k += 128) {
+        const float mf = tf_ds_loop_bf16_float(fr[k]);
+        const float rf = tf_ds_loop_bf16_float(rr[k]);
+        const float p = __fmaf_rn(omega, __fsub_rn(mf, rf), mf);
+        pushed[k] = p;
+        sf = __fmaf_rn(mf, mf, sf);
+        sp = __fmaf_rn(p, p, sp);
+    }
+    const float fd = (float)D;
+    const float rms_f = __fsqrt_rn(__fadd_rn(__fdiv_rn(tf_ds_loop_block_sum128(sf, red), fd), 1e-6f));
+    const float rms_p = __fsqrt_rn(__fadd_rn(__fdiv_rn(tf_ds_loop_block_sum128(sp, red), fd), 1e-6f));
+    const float scale = __fdiv_rn(rms_f, rms_p);
+    for (int32_t k = tid; k < D; k += 128)
+        orow[k] = tf_ds_loop_bf16_round(__fmul_rn(pushed[k], scale));
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ds_loop_reduce_add(const tf_ds_loop_bf16* base,

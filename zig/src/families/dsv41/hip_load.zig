@@ -81,6 +81,7 @@ pub const params = struct {
     pub const LoopEntryMid = loop_ops.params.EntryMid;
     pub const LoopEntryOut = loop_ops.params.EntryOut;
     pub const LoopReduceAdd = loop_ops.params.ReduceAdd;
+    pub const LoopCd = loop_ops.params.LoopCd;
     pub const GroupPlace = extern struct { pick: u64, counts: u64, ids: u64, count: u64, members: u64, p: i32, slots: i32, e: i32, maxm: i32 };
     pub const WorkList = extern struct { counts: u64, ids: u64, count: u64, maxu: i32, work_gu: u64, rows_gu: i32, n_gu: i32, work_d: u64, rows_d: i32, n_d: i32, skip_e: i32 };
     pub const ExpertsRotIn = extern struct { x: u64, x_stride: i32, pick: u64, suh_g: u64, suh_u: u64, xg: u64, xu: u64, d: i32, slots: i32, e: i32 };
@@ -138,6 +139,7 @@ pub fn loop(kit: *const gpu.Kit) !loop_ops.Kernels {
         .entry_mid = try bind(kit, "loop.entry_mid", p.LoopEntryMid),
         .entry_out = try bind(kit, "loop.entry_out", p.LoopEntryOut),
         .reduce_add = try bind(kit, "loop.reduce_add", p.LoopReduceAdd),
+        .loop_cd = try bind(kit, "loop.cd", p.LoopCd),
     };
 }
 
@@ -555,8 +557,13 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .copy16 = fake(&n), .argmax_rows = fake(&n), .argmax_half = fake(&n), .head_merge = fake(&n), .head_topk = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
     };
     const x: exact_mod.Exact = .{
-        .module = undefined, .kit_owned = true, .k_rms_norm = fake(&n), .k_compress2 = fake(&n), .k_rope = fake(&n),
-        .k_bf16_scale = fake(&n), .k_hc_mean4 = fake(&n),
+        .module = undefined,
+        .kit_owned = true,
+        .k_rms_norm = fake(&n),
+        .k_compress2 = fake(&n),
+        .k_rope = fake(&n),
+        .k_bf16_scale = fake(&n),
+        .k_hc_mean4 = fake(&n),
     };
     const s: gpu.Stream = .{ .d = &fake_driver, .handle = @ptrFromInt(0x20) };
     const p = params;
@@ -616,14 +623,16 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x4000, 5120, 5120, 6, true), .{.{ dk.edit.?, p.DenseEdit }});
 
     // R5-A loop adapter kernels: entry, LoRA (replicated, column, row-local narrowed), and row reduction
-    const lk: loop_ops.Kernels = .{ .lora_a = fake(&n), .lora_b = fake(&n), .entry_mid = fake(&n), .entry_out = fake(&n), .reduce_add = fake(&n) };
+    const lk: loop_ops.Kernels = .{ .lora_a = fake(&n), .lora_b = fake(&n), .entry_mid = fake(&n), .entry_out = fake(&n), .reduce_add = fake(&n), .loop_cd = fake(&n) };
     try expectPacked(loop_ops.loraA(&lk, s, .{ .x = 0x1000, .ldx = 5120, .x_kind = .bf16, .a = 0x2000, .k = 5120, .c = 32, .t = 0x3000, .rows = 2048 }), .{.{ lk.lora_a, p.LoopLoraA }});
     try expectPacked(loop_ops.loraB(&lk, s, .{ .t = 0x1000, .t_ld = 32, .b = 0x2000, .n = 16384, .scale = 2.0, .out = 0x3000, .ldo = 16384, .out_kind = .bf16, .rows = 2048 }), .{.{ lk.lora_b, p.LoopLoraB }});
     try expectPacked(loop_ops.loraB(&lk, s, .{ .t = 0x1000, .t_ld = 16, .b = 0x2000, .n = 5120, .scale = 2.0, .out = 0x3000, .ldo = 5120, .out_kind = .local_bf16, .rows = 5, .groups = 4, .t_gstride = 80, .b_gstride = 16 * 5120, .o_gstride = 5120 }), .{.{ lk.lora_b, p.LoopLoraB }});
     const ew: loop_ops.EntryW = .{ .gs = 0x4000, .gm = 0x5000, .a = 0x6000, .b = 0x7000 };
     try expectPacked(loop_ops.entry(&lk, s, 0x1000, 0x2000, ew, 0x8000, 0x9000, 0xa000, 1, 4, 5120), .{ .{ lk.entry_mid, p.LoopEntryMid }, .{ lk.entry_out, p.LoopEntryOut } });
     try expectPacked(loop_ops.reduceAdd(&lk, s, 0x1000, 0x2000, 0x3000, 0x4000, 5 * 5120), .{.{ lk.reduce_add, p.LoopReduceAdd }});
+    try expectPacked(loop_ops.loopCd(&lk, s, 0x1000, 0x2000, 0x3000, 0.3, 20, 5120), .{.{ lk.loop_cd, p.LoopCd }});
     try std.testing.expectError(error.EntryInPlace, loop_ops.entryOut(&lk, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x1000, 1, 4, 5120));
+    try std.testing.expectError(error.LoopCdInPlace, loop_ops.loopCd(&lk, s, 0x1000, 0x2000, 0x2000, 0.3, 20, 5120));
 
     // vision.hip, on a 1920x1080 picture's shapes (8418 patches, 968 cells) through vit_hip.zig's launchers
     const vk: vit_hip.Kernels = .{ .linear = fake(&n), .rms_norm = fake(&n), .attention = fake(&n), .rope = fake(&n), .add = fake(&n), .silu_mul = fake(&n), .gelu = fake(&n), .unfold = fake(&n), .span = fake(&n) };
@@ -667,8 +676,16 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     seen.n = 0;
 
     var xk: exl3_experts.Kernels = .{
-        .base = undefined, .cb = undefined, .kit_owned = true, .group_count = fake(&n), .group_place = fake(&n), .work_list = fake(&n),
-        .rot_in = fake(&n), .gateup_epilogue = fake(&n), .down_combine = fake(&n), .decode_prep = fake(&n),
+        .base = undefined,
+        .cb = undefined,
+        .kit_owned = true,
+        .group_count = fake(&n),
+        .group_place = fake(&n),
+        .work_list = fake(&n),
+        .rot_in = fake(&n),
+        .gateup_epilogue = fake(&n),
+        .down_combine = fake(&n),
+        .decode_prep = fake(&n),
     };
     for (0..3) |r| {
         xk.mma[r] = fake(&n);
@@ -676,16 +693,33 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         xk.cp[r] = .{ fake(&n), fake(&n) };
     }
     const ex: @import("weights.zig").Experts = .{
-        .trellis = 0x100000, .gate_ptr = 0x110000, .up_ptr = 0x120000, .down_ptr = 0x130000, .gate_k2 = 0x140000, .up_k2 = 0x150000,
-        .down_k2 = 0x160000, .suh_g = 0x170000, .suh_u = 0x180000, .svh_g = 0x190000, .svh_u = 0x1a0000, .suh_d = 0x1b0000,
-        .svh_d = 0x1c0000, .count = 385, .dims = 5120, .width = 1152, .k2_gu = .{ 2, 3 }, .k2_d = .{ 2, 3 }, .down_k = 1152, .down_n = 5120,
+        .trellis = 0x100000,
+        .gate_ptr = 0x110000,
+        .up_ptr = 0x120000,
+        .down_ptr = 0x130000,
+        .gate_k2 = 0x140000,
+        .up_k2 = 0x150000,
+        .down_k2 = 0x160000,
+        .suh_g = 0x170000,
+        .suh_u = 0x180000,
+        .svh_g = 0x190000,
+        .svh_u = 0x1a0000,
+        .suh_d = 0x1b0000,
+        .svh_d = 0x1c0000,
+        .count = 385,
+        .dims = 5120,
+        .width = 1152,
+        .k2_gu = .{ 2, 3 },
+        .k2_d = .{ 2, 3 },
+        .down_k = 1152,
+        .down_n = 5120,
     };
     const sc: exl3_experts.Scratch = .{ .rows = 2048, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .no_y = 0x240000, .ids = 0x250000, .count = 0x260000, .counts = 0x270000, .members = 0x280000, .work_gu = 0x290000, .work_d = 0x2a0000, .order = 0x2b0000, .jobs = 0x2c0000, .meta = 0x2d0000 };
     const rg = exl3_experts.range(2, 3);
     try expectPacked(exl3_experts.prompt(&xk, s, ex, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
-        .{ xk.group_count, p.GroupCount },         .{ xk.group_place, p.GroupPlace }, .{ xk.work_list, p.WorkList },
-        .{ xk.rot_in, p.ExpertsRotIn },            .{ xk.mma[rg].?, p.GroupedMma },   .{ xk.gateup_epilogue, p.GateupEpilogue },
-        .{ xk.rows[rg].?, p.GroupedRows },         .{ xk.down_combine, p.DownCombine },
+        .{ xk.group_count, p.GroupCount }, .{ xk.group_place, p.GroupPlace },   .{ xk.work_list, p.WorkList },
+        .{ xk.rot_in, p.ExpertsRotIn },    .{ xk.mma[rg].?, p.GroupedMma },     .{ xk.gateup_epilogue, p.GateupEpilogue },
+        .{ xk.rows[rg].?, p.GroupedRows }, .{ xk.down_combine, p.DownCombine },
     });
     // with the kit's prompt experts (routed K2 4, the shared expert's 6): count, place, rot, gu and down for each K2, combine
     var pfk: exl3_experts.Pf = .{ .count = fake(&n), .place = fake(&n), .rot = fake(&n), .combine = fake(&n) };
@@ -698,8 +732,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     exs.k2_masks = .{ 1 << 4 | 1 << 6, 1 << 4 | 1 << 6 };
     const P = p.PfExperts;
     try expectPacked(exl3_experts.prompt(&xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
-        .{ pfk.count, P },          .{ pfk.place, P },          .{ pfk.rot, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
-        .{ pfk.down[0][4].?, P },   .{ pfk.down[0][6].?, P },   .{ pfk.combine, P },
+        .{ pfk.count, P },        .{ pfk.place, P },        .{ pfk.rot, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
+        .{ pfk.down[0][4].?, P }, .{ pfk.down[0][6].?, P }, .{ pfk.combine, P },
     });
     xk.pf = null;
     const dsc: exl3_experts.DecodeScratch = .{ .rows = 16, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .y = 0x240000, .cnt_gu = 0x250000, .cnt_d = 0x260000, .epoch = 0x270000, .ready = 0x280000, .ready_cnt = 0x290000, .ids = 0x2a0000, .count = 0x2b0000, .members = 0x2c0000 };
@@ -721,8 +755,16 @@ test "coverage names each missing specialization the weights reach, once" {
     var pf: exl3_prefill.Kernels = .{ .module = undefined, .rot_in = fake(&n), .kit_owned = true };
     var lg: exl3_linear.Kernels = .{ .module = undefined, .rot_many = fake(&n), .kit_owned = true };
     var xk: exl3_experts.Kernels = .{
-        .base = undefined, .cb = undefined, .kit_owned = true, .group_count = fake(&n), .group_place = fake(&n), .work_list = fake(&n),
-        .rot_in = fake(&n), .gateup_epilogue = fake(&n), .down_combine = fake(&n), .decode_prep = fake(&n),
+        .base = undefined,
+        .cb = undefined,
+        .kit_owned = true,
+        .group_count = fake(&n),
+        .group_place = fake(&n),
+        .work_list = fake(&n),
+        .rot_in = fake(&n),
+        .gateup_epilogue = fake(&n),
+        .down_combine = fake(&n),
+        .decode_prep = fake(&n),
     };
     // the checkpoint's dense K2 {8, 10, 12, 16} at both warp counts, the experts' two ranges
     for ([_]usize{ 8, 10, 12, 16 }) |k2| {
@@ -740,8 +782,26 @@ test "coverage names each missing specialization the weights reach, once" {
         }
     }.f;
     const ex: weights.Experts = .{
-        .trellis = 1, .gate_ptr = 1, .up_ptr = 1, .down_ptr = 1, .gate_k2 = 1, .up_k2 = 1, .down_k2 = 1, .suh_g = 1, .suh_u = 1, .svh_g = 1,
-        .svh_u = 1, .suh_d = 1, .svh_d = 1, .count = 385, .dims = 5120, .width = 1152, .k2_gu = .{ 4, 6 }, .k2_d = .{ 4, 6 }, .down_k = 1152, .down_n = 5120,
+        .trellis = 1,
+        .gate_ptr = 1,
+        .up_ptr = 1,
+        .down_ptr = 1,
+        .gate_k2 = 1,
+        .up_k2 = 1,
+        .down_k2 = 1,
+        .suh_g = 1,
+        .suh_u = 1,
+        .svh_g = 1,
+        .svh_u = 1,
+        .suh_d = 1,
+        .svh_d = 1,
+        .count = 385,
+        .dims = 5120,
+        .width = 1152,
+        .k2_gu = .{ 4, 6 },
+        .k2_d = .{ 4, 6 },
+        .down_k = 1152,
+        .down_n = 5120,
     };
     var layers = [_]weights.Layer{.{ .idx = 0, .ratio = 4, .wq_a = lin(8), .wq_b = lin(10), .wkv = lin(12), .wo_a = .{ lin(16), lin(16), lin(16), lin(16) }, .wo_b = lin(8), .experts = ex }};
     var w: weights.Weights = .{ .gpa = std.testing.allocator, .head = lin(16), .layers = &layers };
