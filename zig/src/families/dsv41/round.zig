@@ -1094,6 +1094,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     // strictly inside the core, so a stretch cannot cut between them)
     var anchor: struct { sh: prompt.Shared = .{}, kk: usize = 0, cand: bool = false, cblk: bool = false } = .{};
     var lx: loop_lora.Ctx = undefined;
+    const cd_on = if (loop) |lp| lp.cdActive() else false;
     if (loop) |lp| lx = loop_resident.CtxOf(lp);
     while (true) {
         const v: loop_resident.Visit = if (vit) |*it| (it.next() orelse break) else blk: {
@@ -1139,10 +1140,24 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
                     .r5a => {
                         const ew = lp.entry orelse return error.NoLoopEntry;
                         try loop_ops.entry(&lp.k, e.s, lp.anchor_h, h, ew, lp.e_mid, lp.e_stat, spare, R, c.hc, d);
+                        if (cd_on) try gpu.copyD2DAsync(dd, e.s.handle, lp.anchor_h, h, hb);
                         std.mem.swap(u64, &h, &spare);
                     },
                     .stock => return error.NoLoop,
                 }
+            }
+        }
+        if (cd_on and v.pass == 0) {
+            const lp = loop orelse return error.NoLoop;
+            if (l == lp.coda[0]) {
+                // Depth 2's LoopCD reference is pass 0's core output, saved at the pass-1 turn. Materialize pass 1's
+                // post-core streams, contrast them before coda layer 36, then let the coda mix the LoopCD result.
+                try rd.joinSide(e);
+                if (pending) |gp| {
+                    try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+                    pending = null;
+                }
+                try loop_ops.loopCd(&lp.k, e.s, h, lp.anchor_h, h, lp.cd_omega, R * c.hc, d);
             }
         }
         const lay = w.layers[l];

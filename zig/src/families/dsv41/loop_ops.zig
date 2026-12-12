@@ -1,5 +1,5 @@
-//! R5-A loop-adapter GPU launchers and the host references that replay their exact reduction order (PR 3).
-//! hip_load.zig binds the five loop.* kernels from the native kit; the kernels themselves are loop.hip. The
+//! R5-A loop-adapter GPU launchers and the host references that replay their exact reduction order (PR 3/PR 7).
+//! hip_load.zig binds the six loop.* kernels from the native kit; the kernels themselves are loop.hip. The
 //! references here are deliberately separate from loop_reference.zig's serial oracle math: they model the GPU's
 //! 256-lane partials, xor trees, wave-order sums, and increasing-input-order FMA so a GPU test can compare bits,
 //! while the serial references keep checking independently generated fixtures.
@@ -78,6 +78,14 @@ pub const params = struct {
         out: u64,
         count: u64,
     };
+    pub const LoopCd = extern struct {
+        final: u64,
+        ref: u64,
+        out: u64,
+        omega: f32,
+        rs: i32,
+        d: i32,
+    };
 };
 
 /// The bound kernels (hip_load.loop). `module`/`kit_owned` are not needed: the kit owns the code objects.
@@ -87,6 +95,7 @@ pub const Kernels = struct {
     entry_mid: gpu.Function,
     entry_out: gpu.Function,
     reduce_add: gpu.Function,
+    loop_cd: gpu.Function,
 };
 
 pub const LoraA = struct {
@@ -216,6 +225,19 @@ pub fn reduceAdd(k: *const Kernels, s: gpu.Stream, base: u64, delta0: u64, delta
     args.add(out);
     args.add(@as(u64, count));
     try gpu.launch.launch(k.reduce_add, .{ .grid = .{ .x = @intCast(@min((count + 255) / 256, 65535)) }, .block = .{ .x = 256 } }, s, &args);
+}
+
+/// loop_cd over `rs = rows * hc` independent row-streams: grid rs, block 128. out may alias final, not ref.
+pub fn loopCd(k: *const Kernels, s: gpu.Stream, final: u64, ref: u64, out: u64, omega: f32, rs: usize, d: usize) !void {
+    if (rs == 0) return;
+    if (d == 0 or d > max_entry_d) return error.BadLoopCdWidth;
+    if (out == ref) return error.LoopCdInPlace;
+    var args: gpu.Args = .{};
+    for ([_]u64{ final, ref, out }) |v| args.add(v);
+    args.add(omega);
+    args.add(try i32v(rs));
+    args.add(try i32v(d));
+    try gpu.launch.launch(k.loop_cd, .{ .grid = .{ .x = @intCast(rs) }, .block = .{ .x = 128 } }, s, &args);
 }
 
 // -- host references: the kernels' exact arithmetic
@@ -427,6 +449,45 @@ pub fn kernelEntryOut(
             const t3 = av + t2;
             const t4 = gm[stream * d + col] * delta;
             out[row * d + col] = lr.f32ToBf16(t3 + t4);
+        }
+    }
+}
+
+pub fn kernelLoopCd(
+    final: []const u16,
+    ref: []const u16,
+    out: []u16,
+    omega: f32,
+    rs: usize,
+    d: usize,
+) !void {
+    if (d == 0 or d > max_entry_d) return error.BadLoopCdWidth;
+    if (final.len < rs * d or ref.len < rs * d or out.len < rs * d) return error.LoopShape;
+    const fd: f32 = @floatFromInt(d);
+    for (0..rs) |row| {
+        var sf: [128]f32 = undefined;
+        var sp: [128]f32 = undefined;
+        for (0..128) |tid| {
+            var af: f32 = 0;
+            var ap: f32 = 0;
+            var k = tid;
+            while (k < d) : (k += 128) {
+                const mf = lr.bf16ToF32(final[row * d + k]);
+                const rf = lr.bf16ToF32(ref[row * d + k]);
+                const pushed = @mulAdd(f32, omega, mf - rf, mf);
+                af = @mulAdd(f32, mf, mf, af);
+                ap = @mulAdd(f32, pushed, pushed, ap);
+            }
+            sf[tid] = af;
+            sp[tid] = ap;
+        }
+        const rms_f = @sqrt(blockSum128(&sf) / fd + 1e-6);
+        const rms_p = @sqrt(blockSum128(&sp) / fd + 1e-6);
+        const scale = rms_f / rms_p;
+        for (0..d) |k| {
+            const mf = lr.bf16ToF32(final[row * d + k]);
+            const rf = lr.bf16ToF32(ref[row * d + k]);
+            out[row * d + k] = lr.f32ToBf16(@mulAdd(f32, omega, mf - rf, mf) * scale);
         }
     }
 }

@@ -223,6 +223,8 @@ pub const Shape = struct {
     streams: usize,
     ring_bytes: usize,
     anchor_rows: usize,
+    cd_omega: f32 = 0,
+    cd_ref: loop_adapter.CdRef = .prev,
 };
 
 pub const Device = struct {
@@ -239,6 +241,8 @@ pub const Loop = struct {
     coda: [2]u32,
     scale: f32,
     digest: u64,
+    cd_omega: f32 = 0,
+    cd_ref: loop_adapter.CdRef = .prev,
     round: Round = .oracle,
     layers: [loop_adapter.host.max_layers]?Layer = @splat(null),
     entry: ?Entry = null,
@@ -268,6 +272,13 @@ pub const Loop = struct {
     pub fn passRing(l: *const Loop, li: usize) ?u64 {
         if (li < l.core[0] or li >= l.core[1]) return null;
         return l.pass_rings[li - l.core[0]];
+    }
+
+    /// LoopCD-Hidden is a depth-2 coda input transform for the trained R5-A schedule. `first` and `prev`
+    /// coincide at depth 2. The `.zero` schedule is the stock-identity gate: its pass-0 and pass-1 SWA state
+    /// need not match at a replay cut, so applying LoopCD there would not be an identity.
+    pub fn cdActive(l: *const Loop) bool {
+        return l.mode == .r5a and l.cd_omega != 0;
     }
 
     /// The visit schedule for layers [li, end) (the core twice when it lies in the stretch).
@@ -407,6 +418,8 @@ pub fn upload(gpa: std.mem.Allocator, mode: Mode, host: ?*const HostAdapter, d: 
         .coda = coda,
         .scale = if (host) |h| h.meta.scale else 0,
         .digest = if (host) |h| h.digest else 0,
+        .cd_omega = sh.cd_omega,
+        .cd_ref = sh.cd_ref,
         .round = if (host) |h| h.meta.round else .oracle,
         .anchor_rows = sh.anchor_rows,
         .plan = p,
@@ -616,7 +629,6 @@ test "state keys bind base, adapter, depth, rank and world" {
     try std.testing.expectEqual(@as(u64, 0x800350a07d95a7b1), k1.adapter);
     try std.testing.expectError(error.LoopNeedsTp2, stateKey(0x1234, &l, 2, 2));
 }
-
 
 test "the loop visit schedule: prelude, core pass 0, core pass 1, coda" {
     var ls: [loop_adapter.host.max_layers]?Layer = @splat(null);

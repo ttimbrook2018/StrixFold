@@ -570,6 +570,8 @@ pub const Model = struct {
                 .streams = o.streams,
                 .ring_bytes = m.eng.ringBytes(),
                 .anchor_rows = chunk_rows,
+                .cd_omega = m.loop.cd_omega,
+                .cd_ref = m.loop.cd_ref,
             };
             const dev = loop_resident.Device{ .d = d, .stream = m.stream, .arena = &m.arena, .k = m.loop_k orelse return error.LoopNotImplemented, .layers = m.w.layers };
             m.loop_resident = try loop_resident.upload(gpa, loop_mode, if (m.loop_host) |*h| h else null, loop_dims, dev, sh);
@@ -1211,6 +1213,7 @@ pub const Model = struct {
         }
         const ew = lp.entry orelse return error.NoLoopEntry;
         try loop_ops.entry(&lp.k, e.s, lp.anchor_h, ch.h, ew, lp.e_mid, lp.e_stat, ch.h_alt, n, c.hc, c.hidden);
+        if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
         std.mem.swap(u64, &ch.h, &ch.h_alt);
     }
 
@@ -1251,10 +1254,19 @@ pub const Model = struct {
             }
         }
         var anchor: LoopAnchor = .{};
+        const cd_on = lp.cdActive();
         var it = lp.visits(0, c.layers);
         while (it.next()) |v| {
             const li: usize = v.layer;
             if (v.turn) try loopTurn(m, lp, ch, &shared, &anchor, v.pass);
+            if (cd_on and v.pass == 0 and li == lp.coda[0]) {
+                // LoopCD-Hidden: contrast pass 1's post-core streams against the saved pass-0 reference before coda.
+                if (ch.pending) {
+                    try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
+                    ch.pending = false;
+                }
+                try loop_ops.loopCd(&lp.k, e.s, ch.h, lp.anchor_h, ch.h, lp.cd_omega, ch.n * c.hc, c.hidden);
+            }
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
                     if (pt) |t| {
