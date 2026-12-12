@@ -328,6 +328,11 @@ fn i32a(a: *gpu.Args, v: usize) void {
 /// expert outputs weighted by wts, summed in slot order. x bf16 [R, D] (row stride x_stride elements), pick int32 and
 /// wts fp32 [R, slots] contiguous; every pick an expert id (the shared expert is the last).
 pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    return promptAdd(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit, 0);
+}
+
+/// prompt with an fp32 [rows, D] partial added in the down-combine (the loop's shared expert; 0: none).
+pub fn promptAdd(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64) !void {
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = ex.count;
@@ -403,7 +408,7 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch
     if (n_d > 0) try launch(down, s, .{ 1, d / 128, n_d }, 4 * 32, &a);
 
     a = .{};
-    for ([_]u64{ sc.z, pick, ex.svh_d, sc.no_y, wts, 0, out }) |v| a.add(v);
+    for ([_]u64{ sc.z, pick, ex.svh_d, sc.no_y, wts, add, out }) |v| a.add(v);
     for ([_]usize{ p, d, 1, e, slots, 0 }) |v| i32a(&a, v);
     try launch(k.down_combine, s, .{ r, d / 128, 1 }, 32 * slots, &a);
 }

@@ -1,7 +1,6 @@
-//! R5-A loop-adapter admission (PR 1: configuration; PR 2: host loader and reference math).
-//! Until the recurrent path exists, Model.open refuses a valid depth-2 configuration with
-//! error.LoopNotImplemented rather than silently running stock. Depth 1 is the stock path and
-//! adds nothing to the plan identity.
+//! R5-A loop-adapter admission (PR 1: configuration; PR 2: host loader and reference math; PR 4: resident state).
+//! Depth 1 is the stock path and adds nothing to the plan identity. PR 4 admits depth 2 through Model.open and
+//! loads its resident weights/rings. PR 5 adds depth-2 prefill; PR 6 still refuses depth-2 decode/verify.
 const std = @import("std");
 
 pub const host = @import("loop_adapter_host.zig");
@@ -23,6 +22,7 @@ pub const Options = struct {
     cd_omega: f32 = 0,
     cd_ref: CdRef = .prev,
     cd_ref_set: bool = false, // an explicit LOOP_CD_REF is a LoopCD request even with omega 0
+    resolved_digest: ?u64 = null, // the opened adapter's content digest (PR 4); null before admission
 
     /// The environment, with LOOP_* taking precedence over the Kalibrated/vLLM aliases.
     pub fn fromEnv() !Options {
@@ -81,8 +81,8 @@ pub const Options = struct {
         var w: std.Io.Writer = .fixed(buf);
         try w.print(" loop={d} loop_mode={s}", .{ o.depth, @tagName(m) });
         if (m == .r5a) {
-            const dir = o.adapterDir().?;
-            try w.print(" loop_adapter={x:0>16}", .{std.hash.Wyhash.hash(0, dir)});
+            const digest = o.resolved_digest orelse std.hash.Wyhash.hash(0, o.adapterDir().?);
+            try w.print(" loop_adapter={x:0>16}", .{digest});
         }
         if (o.cdActive()) {
             try w.print(" loop_cd={x:0>8}/{s}", .{ @as(u32, @bitCast(o.cd_omega)), @tagName(o.cd_ref) });

@@ -21,6 +21,7 @@ const weights = @import("weights.zig");
 const tri_aux = @import("tri_aux.zig");
 const dense_mod = @import("dense.zig");
 const vit_hip = @import("vit_hip.zig");
+const loop_ops = @import("loop_ops.zig");
 
 /// The parameter lists, field for field in the order ops.zig and exact.zig add them (u64: a device address or a u64).
 pub const params = struct {
@@ -66,6 +67,12 @@ pub const params = struct {
     pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, accumulate: i32 };
     pub const DenseSwiglu = extern struct { g: u64, u: u64, ld: i64, h: u64, ldh: i64, rows: i32, width: i32, limit: f32 };
     pub const DenseEdit = extern struct { r: u64, g: u64, alpha: f32, y: u64, ldy: i64, out: u64, ldo: i64, n: i32, accumulate: i32 };
+    // loop.zig (R5-A, loop_ops.zig)
+    pub const LoopLoraA = loop_ops.params.LoraA;
+    pub const LoopLoraB = loop_ops.params.LoraB;
+    pub const LoopEntryMid = loop_ops.params.EntryMid;
+    pub const LoopEntryOut = loop_ops.params.EntryOut;
+    pub const LoopReduceAdd = loop_ops.params.ReduceAdd;
     pub const GroupPlace = extern struct { pick: u64, counts: u64, ids: u64, count: u64, members: u64, p: i32, slots: i32, e: i32, maxm: i32 };
     pub const WorkList = extern struct { counts: u64, ids: u64, count: u64, maxu: i32, work_gu: u64, rows_gu: i32, n_gu: i32, work_d: u64, rows_d: i32, n_d: i32, skip_e: i32 };
     pub const ExpertsRotIn = extern struct { x: u64, x_stride: i32, pick: u64, suh_g: u64, suh_u: u64, xg: u64, xu: u64, d: i32, slots: i32, e: i32 };
@@ -111,6 +118,18 @@ fn bind(kit: *const gpu.Kit, comptime id: []const u8, comptime P: type) !gpu.Fun
 fn optional(kit: *const gpu.Kit, comptime id: []const u8, comptime P: type) !?gpu.Function {
     if (kit.find(id, &.{}) == null) return null;
     return try bind(kit, id, P);
+}
+
+/// loop.hip's R5-A kernels: required together (the depth-2 entry and LoRA path).
+pub fn loop(kit: *const gpu.Kit) !loop_ops.Kernels {
+    const p = params;
+    return .{
+        .lora_a = try bind(kit, "loop.lora_a", p.LoopLoraA),
+        .lora_b = try bind(kit, "loop.lora_b", p.LoopLoraB),
+        .entry_mid = try bind(kit, "loop.entry_mid", p.LoopEntryMid),
+        .entry_out = try bind(kit, "loop.entry_out", p.LoopEntryOut),
+        .reduce_add = try bind(kit, "loop.reduce_add", p.LoopReduceAdd),
+    };
 }
 
 /// dense.hip's kernels (the dense projections of a checkpoint that has them): null when the kit has neither, an
@@ -542,6 +561,16 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     // the edit (edit.zig) of a block's wo_b output in place, and of its shared down's added to the MoE sum
     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x3000, 5120, 5120, 6, false), .{.{ dk.edit.?, p.DenseEdit }});
     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x4000, 5120, 5120, 6, true), .{.{ dk.edit.?, p.DenseEdit }});
+
+    // R5-A loop adapter kernels: entry, LoRA (replicated, column, row-local narrowed), and row reduction
+    const lk: loop_ops.Kernels = .{ .lora_a = fake(&n), .lora_b = fake(&n), .entry_mid = fake(&n), .entry_out = fake(&n), .reduce_add = fake(&n) };
+    try expectPacked(loop_ops.loraA(&lk, s, .{ .x = 0x1000, .ldx = 5120, .x_kind = .bf16, .a = 0x2000, .k = 5120, .c = 32, .t = 0x3000, .rows = 2048 }), .{.{ lk.lora_a, p.LoopLoraA }});
+    try expectPacked(loop_ops.loraB(&lk, s, .{ .t = 0x1000, .t_ld = 32, .b = 0x2000, .n = 16384, .scale = 2.0, .out = 0x3000, .ldo = 16384, .out_kind = .bf16, .rows = 2048 }), .{.{ lk.lora_b, p.LoopLoraB }});
+    try expectPacked(loop_ops.loraB(&lk, s, .{ .t = 0x1000, .t_ld = 16, .b = 0x2000, .n = 5120, .scale = 2.0, .out = 0x3000, .ldo = 5120, .out_kind = .local_bf16, .rows = 5, .groups = 4, .t_gstride = 80, .b_gstride = 16 * 5120, .o_gstride = 5120 }), .{.{ lk.lora_b, p.LoopLoraB }});
+    const ew: loop_ops.EntryW = .{ .gs = 0x4000, .gm = 0x5000, .a = 0x6000, .b = 0x7000 };
+    try expectPacked(loop_ops.entry(&lk, s, 0x1000, 0x2000, ew, 0x8000, 0x9000, 0xa000, 1, 4, 5120), .{ .{ lk.entry_mid, p.LoopEntryMid }, .{ lk.entry_out, p.LoopEntryOut } });
+    try expectPacked(loop_ops.reduceAdd(&lk, s, 0x1000, 0x2000, 0x3000, 0x4000, 5 * 5120), .{.{ lk.reduce_add, p.LoopReduceAdd }});
+    try std.testing.expectError(error.EntryInPlace, loop_ops.entryOut(&lk, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x1000, 1, 4, 5120));
 
     // vision.hip, on a 1920x1080 picture's shapes (8418 patches, 968 cells) through vit_hip.zig's launchers
     const vk: vit_hip.Kernels = .{ .linear = fake(&n), .rms_norm = fake(&n), .attention = fake(&n), .rope = fake(&n), .add = fake(&n), .silu_mul = fake(&n), .gelu = fake(&n), .unfold = fake(&n), .span = fake(&n) };

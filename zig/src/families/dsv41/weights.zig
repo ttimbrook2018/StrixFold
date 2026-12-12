@@ -59,6 +59,7 @@ pub const Experts = struct {
     shared_gate: [2]u64 = .{ 0, 0 }, // the shared expert's gate trellis: its first byte and length (the paced L2 prefetch)
     shared_up: [2]u64 = .{ 0, 0 }, // its up and down trellises the same way (the served "moe" fork reads all three)
     shared_down: [2]u64 = .{ 0, 0 },
+    shared_k2: [3]u32 = .{ 0, 0, 0 }, // the shared expert's gate/up/down K2 when it lives in the routed table
 };
 
 pub const Layer = struct {
@@ -425,10 +426,12 @@ const Loader = struct {
             x.shared_gate = .{ 0, 0 };
             x.shared_up = .{ 0, 0 };
             x.shared_down = .{ 0, 0 };
+            x.shared_k2 = .{ 0, 0, 0 };
         } else {
             x.shared_gate = .{ ptrs[n], sizes[n] }; // j = 0 (gate), e = n (the shared expert)
             x.shared_up = .{ ptrs[e_count + n], sizes[e_count + n] };
             x.shared_down = .{ ptrs[2 * e_count + n], sizes[2 * e_count + n] };
+            x.shared_k2 = .{ @intCast(k2s[n]), @intCast(k2s[e_count + n]), @intCast(k2s[2 * e_count + n]) };
         }
         x.count = @intCast(e_count);
         x.dims = @intCast(d);

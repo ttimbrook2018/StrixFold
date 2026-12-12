@@ -13,6 +13,11 @@ bin=$root/zig-out/native-hip/test
 programs=(tf-dsv41-hip-smoke)
 [ -x "$bin/tf-dsv41-hip-abi-test" ] && programs+=(tf-dsv41-hip-abi-test)
 [ -x "$bin/tf-dsv41-hip-glue-test" ] && programs+=(tf-dsv41-hip-glue-test)
+if [ ! -x "$bin/tf-dsv41-hip-loop-test" ]; then
+  echo "missing $bin/tf-dsv41-hip-loop-test: build dsv41-hip-gpu-test" >&2
+  exit 2
+fi
+programs+=(tf-dsv41-hip-loop-test)
 
 {
   echo "{"
@@ -38,6 +43,7 @@ for p in "${programs[@]}"; do
   [ "$p" = tf-dsv41-hip-abi-test ] && extra=(--kit "$bin/kit" --scratch "$scratch")
   [ "$p" = tf-dsv41-hip-abi-test ] && [ -n "${EXTRA_KIT:-}" ] && extra+=(--extra-kit "$EXTRA_KIT")
   [ "$p" = tf-dsv41-hip-glue-test ] && extra=(--kit "$bin/dsv41-kit")
+  [ "$p" = tf-dsv41-hip-loop-test ] && extra=(--kit "$bin/dsv41-kit")
   if [ "$p" = tf-dsv41-hip-glue-test ] && [ -n "${CROSS:-}" ]; then for c in $CROSS; do extra+=(--cross "$c"); done; fi
   start=$(date +%s.%N)
   timeout 600 "$bin/$p" "${extra[@]}" --receipt "$out/$p.json" > "$out/$p.log" 2>&1
