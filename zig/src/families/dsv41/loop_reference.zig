@@ -6,7 +6,7 @@ pub const XIn = union(enum) {
     bf16: []const u16,
     f32: []const f32,
 
-    fn at(self: XIn, i: usize) f32 {
+    pub fn at(self: XIn, i: usize) f32 {
         return switch (self) {
             .bf16 => |v| bf16ToF32(v[i]),
             .f32 => |v| v[i],

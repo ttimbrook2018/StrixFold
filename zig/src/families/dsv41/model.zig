@@ -9,6 +9,8 @@ const std = @import("std");
 const gpu = @import("gpu");
 const Config = @import("config.zig").Config;
 const loop_adapter = @import("loop_adapter.zig");
+const loop_resident = @import("loop_resident.zig");
+const loop_ops = @import("loop_ops.zig");
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
@@ -35,6 +37,7 @@ const host_wait = @import("host_wait.zig");
 const hip_load = @import("hip_load.zig");
 const tri_aux = @import("tri_aux.zig");
 const tri_hc = @import("tri_hc.zig");
+const tri_basic = @import("tri_basic.zig");
 const link = @import("link.zig");
 const ring2d = @import("ring2d.zig");
 const rdma = @import("rdma.zig");
@@ -320,8 +323,12 @@ pub const Model = struct {
     t_forward: u64 = 0,
     t_absorb: u64 = 0,
     // the loop configuration (loop_adapter.zig): depth 1 is stock and adds nothing to the plan; depth 2's identity
-    // carries its mode, adapter and LoopCD settings so both ranks and sf-disk's namespace agree
+    // carries its mode, adapter digest and LoopCD settings so both ranks and sf-disk's namespace agree. The
+    // admitted host adapter stays mapped until the resident upload; loop_k is HIP's kit entry points.
     loop: loop_adapter.Options = .{},
+    loop_host: ?loop_adapter.HostAdapter = null,
+    loop_resident: ?loop_resident.Loop = null,
+    loop_k: ?loop_ops.Kernels = null,
     // sf-disk's identity (disk.zig): the handshake's plan text and the inputs beyond the bundle
     plan_text: []const u8 = "",
     kit_dir: []const u8 = "",
@@ -348,12 +355,14 @@ pub const Model = struct {
         try loop_adapter.validateTopology(loop_cfg, o.rank, o.world, env_world);
         const loop_mode = try loop_cfg.mode();
         if (loop_mode == .r5a) try loop_adapter.checkAdapterFiles(gpa, io, loop_cfg.adapterDir().?);
-        if (loop_mode != .stock) return error.LoopNotImplemented;
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = undefined;
         m.gpa = gpa;
         m.loop = loop_cfg;
+        m.loop_host = null;
+        m.loop_resident = null;
+        m.loop_k = null;
         m.aux_which = tri_aux.Which.triton;
         m.aux = .{};
         m.dk = null;
@@ -369,6 +378,8 @@ pub const Model = struct {
         m.read_ready = .none;
         m.host = std.heap.ArenaAllocator.init(gpa);
         errdefer m.host.deinit();
+        errdefer if (m.loop_resident) |*r| r.deinit(gpa);
+        errdefer if (m.loop_host) |*h| h.close(io);
         const a = m.host.allocator();
         m.io = io;
         m.ctx = ctx;
@@ -444,6 +455,18 @@ pub const Model = struct {
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
+        // PR 4 admission: validate the recurrent core and open/verify the adapter before any model allocation that
+        // depends on it. The digest, not the export path, is what peers and sf-disk compare.
+        const loop_dims = loop_resident.dimsOf(c);
+        if (loop_mode == .zero) try loop_resident.validateCoreShape(c, loop_resident.default_core);
+        if (loop_mode == .r5a) {
+            m.loop_host = try loop_adapter.HostAdapter.open(gpa, io, loop_cfg.adapterDir().?, loop_dims);
+            try loop_resident.validateCoreShape(c, m.loop_host.?.meta.core);
+            m.loop.resolved_digest = m.loop_host.?.digest;
+        }
+        if (comptime gpu.backend != .hip) {
+            if (loop_mode != .stock) return error.LoopNotImplemented;
+        }
         m.stream = try gpu.Stream.init(d, true);
         errdefer m.stream.deinit();
         // 32 MiB: a split prompt half's Engram rows (n x the projection's K bf16, 6 MiB at 1,024 rows) go up in one
@@ -562,6 +585,7 @@ pub const Model = struct {
             // kit's functions: the set's errdefer above is all there is to undo)
             try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
             m.dk = try hip_load.dense(m.kit);
+            if (loop_mode != .stock) m.loop_k = try hip_load.loop(m.kit);
         }
         errdefer m.unloadKernels();
         logPhase(io, t_kern, "kernel sets and coverage", 0);
@@ -657,6 +681,17 @@ pub const Model = struct {
         for (m.rings) |*r| {
             r.* = try m.arena.take(m.streams * m.eng.ringBytes());
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
+        }
+        if (loop_mode != .stock) {
+            const sh = loop_resident.Shape{
+                .rank = o.rank,
+                .world = o.world,
+                .streams = o.streams,
+                .ring_bytes = m.eng.ringBytes(),
+                .anchor_rows = chunk_rows,
+            };
+            const dev = loop_resident.Device{ .d = d, .stream = m.stream, .arena = &m.arena, .k = m.loop_k orelse return error.LoopNotImplemented, .layers = m.w.layers };
+            m.loop_resident = try loop_resident.upload(gpa, loop_mode, if (m.loop_host) |*h| h else null, loop_dims, dev, sh);
         }
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
         if (o.graphs) {
@@ -801,6 +836,7 @@ pub const Model = struct {
         if (m.epool) |p| p.deinit(m.gpa);
         if (m.tables) |*t| t.close();
         if (gpu.features.world4 and gpu.features.verbs_rdma) if (m.rdma_rings) |*r| r.close(m.gpa);
+        if (m.loop_resident) |*r| r.deinit(m.gpa);
         m.blas.close();
         m.arena.deinit();
         m.rope_buf.free();
@@ -819,6 +855,7 @@ pub const Model = struct {
         if (gpu.backend == .hip) m.kit.deinit();
         m.staging.deinit();
         m.stream.deinit();
+        if (m.loop_host) |*h| h.close(m.io);
         m.host.deinit();
         m.gpa.destroy(m);
     }
@@ -837,7 +874,7 @@ pub const Model = struct {
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
     fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
-        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "" };
+        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @backingInt(o.modalities), .plan = "" };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
             id.kit_sha256 = m.kit.manifest_sha256;
@@ -1029,10 +1066,12 @@ pub const Model = struct {
     }
 
     /// A kept prompt state's own bytes (the prompt cache's snapshots; the compressed plane stays in the stream's
-    /// extent): one slot's window ring of every layer and positional stores of every ratio-2 layer.
+    /// extent): one slot's window ring of every layer, the loop's pass rings, and positional stores of every
+    /// ratio-2 layer.
     pub fn snapBytes(m: *const Model) usize {
         const pb = prompt.raw_rows * m.eng.c.head_dim * 4;
         var n: usize = m.rings.len * m.eng.ringBytes();
+        if (m.loop_resident) |r| n += r.plan.slot_rings;
         for (m.caches.raw_kv[0..m.eng.c.layers], m.caches.raw_score[0..m.eng.c.layers]) |k, sc| {
             if (k != 0) n += pb;
             if (sc != 0) n += pb;
@@ -1050,6 +1089,10 @@ pub const Model = struct {
             try m.copyState(r + slot * rb, at, rb, save);
             at += rb;
         }
+        if (m.loop_resident) |r| for (r.pass_rings) |base| {
+            try m.copyState(base + slot * rb, at, rb, save);
+            at += rb;
+        };
         for (m.caches.raw_kv[0..m.eng.c.layers], m.caches.raw_score[0..m.eng.c.layers]) |k, sc| {
             for ([_]u64{ k, sc }) |live| if (live != 0) {
                 try m.copyState(live + slot * pb, at, pb, save);
@@ -1156,6 +1199,20 @@ pub const Model = struct {
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > m.prefill_chunk or seq.len != start + n) return error.BadChunk;
+        if (m.loop_resident != null) {
+            // The loop path keeps stock's split geometry (two halves of at most prefill_chunk / 2), running each half
+            // through the visit schedule in turn. The first half is encoder-only (its rows precede the replay cut);
+            // the second carries the core and the head.
+            if (m.split_min > 0) {
+                const s = splitAt(n, replay -| start, m.ch.cap, m.ch.cap) orelse 0;
+                if (s >= m.split_min or n > m.ch.cap) {
+                    if (s == 0) return error.ChunkTooLong;
+                    _ = try m.fillLoopWhole(seq[0 .. start + s], start, s, replay);
+                    return m.fillLoopWhole(seq, start + s, n - s, replay);
+                }
+            }
+            return m.fillLoopWhole(seq, start, n, replay);
+        }
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
@@ -1492,6 +1549,167 @@ pub const Model = struct {
         // no synchronize: the next chunk's host steps (its first Engram layer's hashing, table reads and decode, ~0.14 s
         // at 2,048 rows) run while this chunk's kernels do; readers of the results (the prompt's logits) synchronize.
         // The profile (--profile 2) times a chunk to its end, so it alone waits.
+        if (pt) |t| {
+            try m.stream.synchronize();
+            try t.finish();
+        }
+        return true;
+    }
+
+    /// A loop turn's host state: pass 0 stashes the shared selection state and (zero mode) the pending MoE post;
+    /// pass 1 restores them.
+    const LoopAnchor = struct { sh: prompt.Shared = .{}, pending: bool = false };
+
+    /// The loop turn. Zero mode stashes/restores the anchor's pending MoE gather so pass 1 replays stock's fused path
+    /// bit-exactly. R5-A posts the prelude/pass-0 gathers first, then enters pass 1 from the posted anchor and pass 0.
+    fn loopTurn(m: *Model, lp: *loop_resident.Loop, ch: *prompt.Chunk, sh: *prompt.Shared, anchor: *LoopAnchor, pass_idx: u1) !void {
+        const e = &m.eng;
+        const c = e.c;
+        const n = ch.n;
+        if (n > lp.anchor_rows) return error.LoopAnchorRows;
+        const hb = n * c.hc * c.hidden * 2;
+        const pb = n * c.hc * 4;
+        const gb = e.world * n * c.hidden * 4;
+        const cb = n * c.hc * c.hc * 4;
+        if (lp.mode == .zero and pass_idx == 0) {
+            try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
+            try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_pre, ch.pre, pb);
+            anchor.sh = sh.*;
+            anchor.pending = ch.pending;
+            if (ch.pending) {
+                try gpu.copyD2DAsync(e.d, e.s.handle, lp.pending_gm, ch.gm, gb);
+                try gpu.copyD2DAsync(e.d, e.s.handle, lp.pending_post, ch.post, pb);
+                try gpu.copyD2DAsync(e.d, e.s.handle, lp.pending_comb, ch.comb, cb);
+            }
+            return;
+        }
+        if (ch.pending) {
+            try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
+            ch.pending = false;
+        }
+        if (pass_idx == 0) {
+            try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
+            try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_pre, ch.pre, pb);
+            anchor.sh = sh.*;
+            return;
+        }
+        sh.* = anchor.sh;
+        try gpu.copyD2DAsync(e.d, e.s.handle, ch.pre, lp.anchor_pre, pb);
+        if (lp.mode == .zero) {
+            try gpu.copyD2DAsync(e.d, e.s.handle, ch.h, lp.anchor_h, hb);
+            ch.pending = anchor.pending;
+            if (anchor.pending) {
+                try gpu.copyD2DAsync(e.d, e.s.handle, ch.gm, lp.pending_gm, gb);
+                try gpu.copyD2DAsync(e.d, e.s.handle, ch.post, lp.pending_post, pb);
+                try gpu.copyD2DAsync(e.d, e.s.handle, ch.comb, lp.pending_comb, cb);
+            }
+            return;
+        }
+        const ew = lp.entry orelse return error.NoLoopEntry;
+        try loop_ops.entry(&lp.k, e.s, lp.anchor_h, ch.h, ew, lp.e_mid, lp.e_stat, ch.h_alt, n, c.hc, c.hidden);
+        std.mem.swap(u64, &ch.h, &ch.h_alt);
+    }
+
+    /// A depth-2 prompt chunk: Kalibrated's visit schedule (prelude, core pass 0, the turn, core pass 1, coda) with
+    /// per-pass core SWA rings and the resident LoRA. Stock prefill stays in fillWhole untouched.
+    fn fillLoopWhole(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
+        const e = &m.eng;
+        const c = e.c;
+        const ch = &m.ch;
+        const lp = &m.loop_resident.?;
+        const lx = loop_resident.CtxOf(lp);
+        const image_id: i64 = if (c.image_token) |t| t else 0;
+        for (0..n) |j| m.ids64[j] = if (seq[start + j] < 0) image_id else seq[start + j];
+        var shared: prompt.Shared = .{};
+        const pt = m.ptimer;
+        if (pt) |t| try t.mark(m.stream, .start);
+        try prompt.begin(e, ch, m.ids64[0..n], start, m.host_pos);
+        if (ch.spans.len > 0) try prompt.embedSpans(e, ch);
+        if (pt) |t| try t.mark(m.stream, .embed);
+        const taps = m.dr != null;
+        var floor: usize = 0;
+        var kv_done: ?usize = null;
+        var ahead: ?std.Thread = m.ahead;
+        m.ahead = null;
+        m.ahead_planned = false;
+        defer if (ahead) |th| th.join();
+        if (m.eh) |*eh| {
+            if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
+                ahead.?.join();
+                ahead = null;
+            }
+            if (ahead == null) {
+                eh.ahead_start = start;
+                eh.ahead_n = n;
+                eh.ahead_ready = .{ false, false };
+                eh.ahead_err = null;
+                ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
+            }
+        }
+        var anchor: LoopAnchor = .{};
+        var it = lp.visits(0, c.layers);
+        while (it.next()) |v| {
+            const li: usize = v.layer;
+            if (v.turn) try loopTurn(m, lp, ch, &shared, &anchor, v.pass);
+            if (li == c.layers / 2) {
+                if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
+                    if (pt) |t| {
+                        try m.stream.synchronize();
+                        try t.finish();
+                    }
+                    return false;
+                }
+                floor = replay;
+                kv_done = li;
+            }
+            if (e.w.layers[li].engram_wkv != null) {
+                const eh = if (m.eh) |*x| x else return error.NoEngramTables;
+                if (ahead) |th| {
+                    th.join();
+                    ahead = null;
+                }
+                if (eh.ahead_err) |err| return err;
+                try prompt.engramApply(e, ch, eh, li, seq);
+                const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
+                const ne = @min(2, c.engram_layers.slice().len);
+                if (j + 1 < ne) {
+                    if (!eh.ahead_ready[j + 1])
+                        ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
+                } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
+                    const nn = @min(chunk_rows, m.fill_seq.len - start - n);
+                    eh.ahead_start = start + n;
+                    eh.ahead_n = nn;
+                    eh.ahead_ready = .{ false, false };
+                    eh.ahead_err = null;
+                    m.ahead_planned = true;
+                    m.ahead = std.Thread.spawn(.{}, prompt.engramReadAheadAll, .{ eh, c, m.fill_seq[0 .. start + n + nn], start + n, nn }) catch null;
+                }
+                if (pt) |t| try t.mark(m.stream, .engram);
+            }
+            try prompt.attnMixes(e, ch, li);
+            if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+            if (pt) |t| try t.mark(m.stream, .mix_attn);
+            const ring = if (v.pass == 0) m.ring_view[li] else (lp.passRing(li) orelse return error.LoopNoPassRing) + m.fill_slot * e.ringBytes();
+            try prompt.attentionLo(e, ch, &m.view, &shared, li, ring, floor, kv_done != null and kv_done.? == li, v.lora, &lx);
+            if (pt) |t| try t.mark(m.stream, .attn);
+            if (ch.attn_world != 1) try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+            if (pt) |t| try t.mark(m.stream, .gather_a);
+            try prompt.ffnMixesWorld(e, ch, li, ch.attn_world);
+            if (pt) |t| try t.mark(m.stream, .mix_ffn);
+            try prompt.moeLora(e, ch, li, v.lora, &lx);
+            if (pt) |t| try t.mark(m.stream, .moe);
+            try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+            if (pt) |t| try t.mark(m.stream, .gather_m);
+            prompt.endLayer(ch);
+        }
+        try m.dumpWindow(ch, seq);
+        try prompt.head(e, ch);
+        if (pt) |t| try t.mark(m.stream, .head);
+        if (m.dr) |*dr| {
+            const dw = c.hidden;
+            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
+            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
+        }
         if (pt) |t| {
             try m.stream.synchronize();
             try t.finish();
@@ -2015,6 +2233,7 @@ pub const Model = struct {
     /// The drafter's batched pass for N streams: each one's pending token at position q0 in its slot (its rings hold
     /// its positions below q0), `steps` drafts each on the host; `keys` (draftRaces()) draw each stream's drafts.
     pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const draft.SampleKey) !void {
+        if (m.loop_resident != null) return error.LoopNotImplemented;
         if (m.dr == null) return error.NoDrafter;
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
