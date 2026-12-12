@@ -1,6 +1,6 @@
 //! R5-A loop-adapter admission (PR 1: configuration; PR 2: host loader and reference math; PR 4: resident state).
 //! Depth 1 is the stock path and adds nothing to the plan identity. PR 4 admits depth 2 through Model.open and
-//! loads its resident weights/rings. PR 5 adds depth-2 prefill; PR 6 still refuses depth-2 decode/verify.
+//! loads its resident weights/rings. PR 5 adds depth-2 prefill and PR 6 depth-2 decode/verify.
 const std = @import("std");
 
 pub const host = @import("loop_adapter_host.zig");

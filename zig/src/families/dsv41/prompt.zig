@@ -973,7 +973,7 @@ pub fn attentionLo(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared,
 }
 
 /// wq_a's and wkv's deltas of x into the bf16 base outputs: one packed [A1 | A2] lora_a, each half's lora_b.
-fn loopAttnIn(e: *const Engine, ch: *Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, x: u64, ldx: usize, qa: u64, ld_qa: usize, ykv: u64, ld_kv: usize, rows: usize) !void {
+pub fn loopAttnIn(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, x: u64, ldx: usize, qa: u64, ld_qa: usize, ykv: u64, ld_kv: usize, rows: usize) !void {
     _ = ch;
     const c = e.c;
     try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = ldx, .x_kind = .bf16, .a = l.in_a, .k = c.hidden, .c = 32, .t = lx.t, .rows = rows });
@@ -982,14 +982,14 @@ fn loopAttnIn(e: *const Engine, ch: *Chunk, lx: *const loop_lora.Ctx, l: *const 
 }
 
 /// wq_b's delta of q's RMSNorm rows qr into q, before q's RoPE.
-fn loopWqB(e: *const Engine, ch: *Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, qr: u64, ld_qr: usize, q: u64, ld_q: usize, rows: usize) !void {
+pub fn loopWqB(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, qr: u64, ld_qr: usize, q: u64, ld_q: usize, rows: usize) !void {
     _ = ch;
     try loop_ops.loraA(&lx.k, e.s, .{ .x = qr, .ldx = ld_qr, .x_kind = .bf16, .a = l.wq_b.a, .k = l.wq_b.k, .c = loop_ops.lora_rank, .t = lx.t, .rows = rows });
     try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = loop_ops.lora_rank, .b = l.wq_b.b, .n = l.wq_b.n, .scale = lx.scale, .out = q, .ldo = ld_q, .out_kind = .bf16, .rows = rows });
 }
 
 /// wo_a's grouped delta of the inverse-RoPE'd attention rows o into u's local group columns.
-fn loopWoA(e: *const Engine, ch: *Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, o: u64, ld_o: usize, gk: usize, u: u64, uw: usize, o_rank: usize, groups: usize, rows: usize) !void {
+pub fn loopWoA(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, o: u64, ld_o: usize, gk: usize, u: u64, uw: usize, o_rank: usize, groups: usize, rows: usize) !void {
     _ = ch;
     const r = loop_ops.lora_rank;
     try loop_ops.loraA(&lx.k, e.s, .{ .x = o, .ldx = ld_o, .x_kind = .bf16, .a = l.wo_a_a, .k = gk, .c = r, .t = lx.t, .rows = rows, .groups = groups, .x_gstride = gk, .a_gstride = gk * r });
@@ -998,7 +998,7 @@ fn loopWoA(e: *const Engine, ch: *Chunk, lx: *const loop_lora.Ctx, l: *const loo
 
 /// wo_b's delta of u (bf16 [rows, uw]) added to this rank's fp32 row-split partial `out` [rows, D]. The following
 /// ffnMixes' gather sums the ranks' partials with their own comb weights.
-fn loopWoB(e: *const Engine, ch: *Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, u: u64, uw: usize, out: u64, d: usize, rows: usize) !void {
+pub fn loopWoB(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, u: u64, uw: usize, out: u64, d: usize, rows: usize) !void {
     _ = ch;
     try loop_ops.loraA(&lx.k, e.s, .{ .x = u, .ldx = uw, .x_kind = .bf16, .a = l.wo_b.a, .k = l.wo_b.k, .c = loop_ops.lora_rank, .t = lx.t, .rows = rows });
     try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = loop_ops.lora_rank, .b = l.wo_b.b, .n = d, .scale = lx.scale, .out = out, .ldo = d, .out_kind = .f32, .rows = rows });
@@ -1300,7 +1300,7 @@ fn moeLo(e: *const Engine, ch: *Chunk, li: usize, l: *const loop_lora.Layer, lx:
     const rslots = c.top_k;
     var xs = ch.xs;
     xs.slots = rslots;
-    const shared_add = try loopSharedTotal(e, ch, li, l, lx);
+    const shared_add = try loopSharedTotal(e, ch, ch.x, n, l, lx);
     const add = shared_add;
     if (n >= exl3_experts.exact_rows) {
         try exl3_experts.promptAdd(e.ex, e.s, lay.experts, xs, ch.x, d, ch.pick_r, ch.wts_r, ch.moeOut(e), n, c.swiglu_limit, add);
@@ -1325,9 +1325,8 @@ fn moeLo(e: *const Engine, ch: *Chunk, li: usize, l: *const loop_lora.Layer, lx:
 /// The shared expert with its LoRA, this rank's fp32 row-split partial (Kalibrated's loopShared): gate/up through the
 /// expert's views, their LoRA in bf16, SwiGLU, down to fp32 and w2's delta added fp32. The routed down-combine adds
 /// this partial on both ranks; the following gather sums the row-split partials.
-fn loopSharedTotal(e: *const Engine, ch: *Chunk, _: usize, l: *const loop_lora.Layer, lx: *const loop_lora.Ctx) !u64 {
+pub fn loopSharedTotal(e: *const Engine, ch: *const Chunk, x: u64, n: usize, l: *const loop_lora.Layer, lx: *const loop_lora.Ctx) !u64 {
     const c = e.c;
-    const n = ch.n;
     const d = c.hidden;
     const sh = l.sh_gate;
     const sh3 = l.sh_up;
@@ -1336,19 +1335,19 @@ fn loopSharedTotal(e: *const Engine, ch: *Chunk, _: usize, l: *const loop_lora.L
     // These base views live in the loop's dedicated strips block, not Chunk.init's counter table: use the prompt GEMM
     // for every row count rather than grouped()'s counter-based decode path.
     if (sh.dense != 0) {
-        try mmRows(e, ch, n, sh, ch.x, d, ch.pm, .fp32, il);
+        try mmRows(e, ch, n, sh, x, d, ch.pm, .fp32, il);
         try e.ops.toBf16(e.s, ch.pm, lx.sh_g, n * il);
     } else {
-        try exl3_prefill.matmul(e.pf, e.t, ch.ws, sh, ch.x, .bf16, d, lx.sh_g, .bf16, il, n);
+        try exl3_prefill.matmul(e.pf, e.t, ch.ws, sh, x, .bf16, d, lx.sh_g, .bf16, il, n);
     }
     if (sh3.dense != 0) {
-        try mmRows(e, ch, n, sh3, ch.x, d, ch.pa, .fp32, il);
+        try mmRows(e, ch, n, sh3, x, d, ch.pa, .fp32, il);
         try e.ops.toBf16(e.s, ch.pa, lx.sh_u, n * il);
     } else {
-        try exl3_prefill.matmul(e.pf, e.t, ch.ws, sh3, ch.x, .bf16, d, lx.sh_u, .bf16, il, n);
+        try exl3_prefill.matmul(e.pf, e.t, ch.ws, sh3, x, .bf16, d, lx.sh_u, .bf16, il, n);
     }
     if (l.sh_a != 0) {
-        try loop_ops.loraA(&lx.k, e.s, .{ .x = ch.x, .ldx = d, .x_kind = .bf16, .a = l.sh_a, .k = d, .c = 32, .t = lx.t, .rows = n });
+        try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = d, .x_kind = .bf16, .a = l.sh_a, .k = d, .c = 32, .t = lx.t, .rows = n });
         try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 0), .t_ld = 32, .b = l.w1_b, .n = il, .scale = lx.scale, .out = lx.sh_g, .ldo = il, .out_kind = .bf16, .rows = n });
         try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 1), .t_ld = 32, .b = l.w3_b, .n = il, .scale = lx.scale, .out = lx.sh_u, .ldo = il, .out_kind = .bf16, .rows = n });
     }

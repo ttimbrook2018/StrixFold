@@ -1235,7 +1235,7 @@ fn runRounds(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *c
         }
         var rc: RoundCheck = .{ .run = run, .eng = eng, .after = rp.call, .call = rp.call, .fwd = fcall, .rows = ids.len, .cfg = if (anchor) c else null };
         const rows: round_mod.Rows = .{ .ids = ids, .pos = pos, .base = base[0], .end = end[0] };
-        round_mod.forward(eng, &rd, ch, caches, rings, eh, seq[0 .. p0 + ids.len], rows, pool_window, .{ .ctx = &rc, .at = RoundCheck.at, .anchor = if (anchor) RoundCheck.anchor else null, .put = RoundCheck.put }, null) catch |err| {
+        round_mod.forward(eng, &rd, ch, caches, rings, null, eh, seq[0 .. p0 + ids.len], rows, pool_window, .{ .ctx = &rc, .at = RoundCheck.at, .anchor = if (anchor) RoundCheck.anchor else null, .put = RoundCheck.put }, null) catch |err| {
             if (err == error.RoundMismatch) return false;
             try w_out.print("{{\"rank\": {d}, \"round\": {d}, \"error\": \"{s}\"}}\n", .{ run.rank, k, @errorName(err) });
             try w_out.flush();
@@ -1536,7 +1536,7 @@ fn runLight(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *co
             const posv = [_]i64{pos};
             const rows: round_mod.Rows = .{ .ids = &ids, .pos = &posv, .base = 0, .end = end - base };
             const before = run.ok;
-            round_mod.forward(eng, &rd, ch, caches, rings, eh, seq[0..have], rows, pool_window, .{ .ctx = &lc, .at = LightCheck.at }, graphs) catch |err| {
+            round_mod.forward(eng, &rd, ch, caches, rings, null, eh, seq[0..have], rows, pool_window, .{ .ctx = &lc, .at = LightCheck.at }, graphs) catch |err| {
                 if (err != error.RoundMismatch) {
                     try w_out.print("{{\"rank\": {d}, \"request\": {d}, \"round_call\": {d}, \"error\": \"{s}\"}}\n", .{ run.rank, req, rp.call, @errorName(err) });
                     try w_out.flush();
@@ -1813,7 +1813,7 @@ fn runDrafted(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *
         }
         var rc: RoundCheck = .{ .run = run, .eng = eng, .after = rp.call, .call = rp.call, .fwd = fcall, .rows = R };
         const rows: round_mod.Rows = .{ .ids = r_ids[0..R], .pos = r_pos[0..R], .slots = r_sl[0..R], .bases = r_base[0..R], .ends = r_end[0..R], .windows = wins[0..nl] };
-        round_mod.forward(eng, &rd, ch, caches, rings, eh, &.{}, rows, pool_window, .{ .ctx = &rc, .at = RoundCheck.at, .put = RoundCheck.put }, null) catch |err| {
+        round_mod.forward(eng, &rd, ch, caches, rings, null, eh, &.{}, rows, pool_window, .{ .ctx = &rc, .at = RoundCheck.at, .put = RoundCheck.put }, null) catch |err| {
             if (err == error.RoundMismatch) return false;
             try w_out.print("{{\"rank\": {d}, \"round_call\": {d}, \"error\": \"{s}\"}}\n", .{ run.rank, rp.call, @errorName(err) });
             try w_out.flush();

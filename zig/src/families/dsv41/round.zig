@@ -28,6 +28,9 @@ const exl3_experts2d = @import("exl3_experts2d.zig");
 const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
+const loop_resident = @import("loop_resident.zig");
+const loop_lora = @import("loop_lora.zig");
+const loop_ops = @import("loop_ops.zig");
 
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
@@ -569,7 +572,7 @@ fn ropeOf(e: *const Engine, lay: weights.Layer) prompt.Rope {
 
 /// _attention2 with _kv_idx (kv_done: q_kv_norm wrote the window KV), the served switches, xh none (hc_rot off): the
 /// layer's attention partial pa [R, D] fp32 from its mixed rows x.
-fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, sh: *prompt.Shared, li: usize) !void {
+fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ring: u64, sh: *prompt.Shared, li: usize, lora: ?*const loop_lora.Layer, lx: *const loop_lora.Ctx) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const t = e.t;
@@ -579,7 +582,6 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const hl = e.heads();
     const ratio: usize = lay.ratio;
     const rope = ropeOf(e, lay);
-    const ring = rings[li];
     const ring_rows = c.window + ring_extra;
     const pos = rd.pos;
     // attn_in: wq_a, wkv and (a kv source of a compressed layer) the compressor's, one group
@@ -619,6 +621,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         const ldxs = [_]usize{ c.hidden, c.hidden, c.hidden, c.hidden };
         try prompt.grouped(e, ch, R, ls[0..n], xs[0..n], ldxs[0..n], outs[0..n], lds[0..n], dts[0..n]);
     }
+    if (lora) |l| if (l.in_a != 0) try prompt.loopAttnIn(e, ch, lx, l, rd.x, c.hidden, rd.qa, lay.wq_a.n, rd.ykv, hd, R);
     try rd.mark(e, .a_in);
     // the indexer's top-k takes every entry it scans (short contexts): its selection needs no scores
     const has_idx = ratio != 0 and lay.idx_wq_b != null;
@@ -644,6 +647,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..n], rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
         try prompt.groupedRotated(e, ch, R, calls[0..n]);
     }
+    if (lora) |l| if (l.wq_b.a != 0) try prompt.loopWqB(e, ch, lx, l, rd.qr, lay.wq_a.n, rd.q, hl * hd, R);
     // the prefetch: this layer's wo_a and wo_b behind q's linears
     {
         var r: [5][2]u64 = @splat(.{ 0, 0 });
@@ -794,6 +798,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         off += R * wo.k;
     }
     try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
+    if (lora) |l| if (l.wo_a_a != 0) try prompt.loopWoA(e, ch, lx, l, rd.o, hl * hd, gk, rd.u, uw, lay.wo_a[0].n, lay.groups, R);
     try rd.mark(e, .a_woa);
     if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
     try rd.mark(e, .a_x);
@@ -805,22 +810,33 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
+    if (lora) |l| if (l.wo_b.a != 0) try prompt.loopWoB(e, ch, lx, l, rd.u, uw, rd.attnOut(e), c.hidden, R);
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
 }
 
 /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
 /// (rowmm_gate), the routing with the shared expert in every row's last slot, the routed experts' decode path.
-fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
+fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lo: ?*const loop_lora.Layer, next: ?usize, loop: ?*const loop_resident.Loop) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const R = rd.r;
     const sl = e.slots();
     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
-    // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
-    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - @intFromBool(lay.shared == null), rd.pick, rd.mw, R, c.experts, sl);
+    // a loop LoRA visit skips the table's shared slot (the shared expert runs separately with its LoRA); stock keeps
+    // the table's last entry (or the past-the-table id when the checkpoint stores the shared expert separately)
+    const shared_id = if (lo != null) ((lay.experts.count + 15) / 16) * 16 else lay.experts.count - @intFromBool(lay.shared == null);
+    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
-    if (lay.shared) |sh| {
+    if (lo) |l| {
+        // the shared expert with its LoRA into the loop's sh_out; the routed combine adds it and skips the unrouted
+        // shared slot (store_y false)
+        if (two2d(e) != null) return error.LoopNeedsTp2;
+        const lp = loop orelse return error.NoLoop;
+        const lx = loop_resident.CtxOf(lp);
+        _ = try prompt.loopSharedTotal(e, ch, rd.x, R, l, &lx);
+        try exl3_experts.decodeOpts(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, lp.sh_out, false);
+    } else if (lay.shared) |sh| {
         // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
         if (two2d(e) != null) return error.NotPortedYet;
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
@@ -836,10 +852,10 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
     } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
-    // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
+    // the prefetch behind the experts: the next visit's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
-    if (li + 1 < e.w.layers.len) {
-        const nx = e.w.layers[li + 1];
+    if (next) |ni| {
+        const nx = e.w.layers[ni];
         if (nx.engram_wkv) |ew| {
             try rd.prefetch(e, &.{linearBytes(ew)}, prefetch_budget / 4);
         } else {
@@ -962,7 +978,7 @@ pub const Graphs = struct {
         return g.map.count();
     }
 
-    fn run(g: *Graphs, key: Key, e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize) !void {
+    fn run(g: *Graphs, key: Key, e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, loop: ?*const loop_resident.Loop, cy: *Carry, li: usize, end: usize) !void {
         if (g.map.getPtr(key)) |en| {
             if (!std.meta.eql(en.start, cy.*)) return error.GraphStateMismatch;
             try en.exec.launchOn(e.s);
@@ -975,7 +991,7 @@ pub const Graphs = struct {
         }
         const start = cy.*;
         try gpu.graph.beginCapture(e.s, .thread_local);
-        stretch(e, rd, ch, cs, rings, cy, li, end, null) catch |err| {
+        stretch(e, rd, ch, cs, rings, loop, cy, li, end, null) catch |err| {
             if (gpu.graph.endCapture(e.s)) |got| {
                 var x = got;
                 x.deinit();
@@ -996,7 +1012,7 @@ pub const Graphs = struct {
 /// compressed rows, the positional store) are the prompt's, extended by the rows; eh: the Engram host (the rows' n-grams
 /// hashed from `seq`, the whole sequence's ids through the rows'). With `graphs` each stretch runs as its graph and a
 /// probe sees only the round's end (its logits and taps).
-pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, context_cap: usize, probe: ?Probe, graphs: ?*Graphs) !void {
+pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, loop: ?*const loop_resident.Loop, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, context_cap: usize, probe: ?Probe, graphs: ?*Graphs) !void {
     const w = e.w;
     const R = rows.ids.len;
     if (R == 0 or R > e.round_rows or rows.pos.len != R) return error.BadRound;
@@ -1035,9 +1051,9 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs != null and !eager) {
-            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn }, e, rd, ch, cs, rings, &cy, li, end);
+            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn }, e, rd, ch, cs, rings, loop, &cy, li, end);
         } else {
-            try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
+            try stretch(e, rd, ch, cs, rings, loop, &cy, li, end, probe);
             if (graphs) |g| g.eager += 1;
         }
         try rd.clock(e, Round.clock_tail);
@@ -1053,7 +1069,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
 
 /// Layers li .. end of a round (the first stretch starts with the rows' streams, the last ends with the head), from
 /// what the stretch before left (cy), which it updates. No host step: the Engram rows are in rd.e_in already.
-fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize, probe: ?Probe) !void {
+fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, loop: ?*const loop_resident.Loop, cy: *Carry, li: usize, end: usize, probe: ?Probe) !void {
     const c = e.c;
     const w = e.w;
     const t = e.t;
@@ -1071,7 +1087,64 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var pre_f = cy.pre_f;
     var ntap = cy.ntap;
     var pending: ?u64 = null;
-    for (li..end) |l| {
+    // the visits: layers li .. end, or with the loop adapter (depth 2) its schedule over them (the core twice)
+    var vit: ?loop_resident.VisitIter = if (loop) |lp| lp.visits(li, end) else null;
+    var plain_l = li;
+    // the loop turn's pass 0 state for pass 1 (the turn and its pass 1 are in this stretch: Engram layers are never
+    // strictly inside the core, so a stretch cannot cut between them)
+    var anchor: struct { sh: prompt.Shared = .{}, kk: usize = 0, cand: bool = false, cblk: bool = false } = .{};
+    var lx: loop_lora.Ctx = undefined;
+    if (loop) |lp| lx = loop_resident.CtxOf(lp);
+    while (true) {
+        const v: loop_resident.Visit = if (vit) |*it| (it.next() orelse break) else blk: {
+            if (plain_l >= end) break;
+            const plain = plain_l;
+            plain_l += 1;
+            break :blk .{ .layer = @intCast(plain), .pass = 0, .lora = null, .turn = false };
+        };
+        const l: usize = v.layer;
+        // the schedule's next visit (the prefetch behind the experts reads its weights)
+        const next: ?usize = nx: {
+            if (vit) |it| {
+                var peek = it;
+                if (peek.next()) |nv| break :nx nv.layer;
+            }
+            break :nx if (l + 1 < w.layers.len) l + 1 else null;
+        };
+        if (v.turn) {
+            // the loop turn: join the side work (it wrote post/comb/pre_out), post the pending gather, then pass 0
+            // stashes the streams, pre and the selection state; pass 1 takes them back and enters at the anchor
+            const lp = loop orelse return error.NoLoop;
+            if (R > lp.anchor_rows) return error.LoopAnchorRows;
+            try rd.joinSide(e);
+            if (pending) |gp| {
+                try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+                pending = null;
+            }
+            const dd = e.d;
+            const hb = R * c.hc * d * 2;
+            const pb = R * c.hc * 4;
+            if (v.pass == 0) {
+                try gpu.copyD2DAsync(dd, e.s.handle, lp.anchor_h, h, hb);
+                try gpu.copyD2DAsync(dd, e.s.handle, lp.anchor_pre, pre, pb);
+                anchor = .{ .sh = sh, .kk = rd.kk, .cand = rd.has_cand, .cblk = rd.has_cblk };
+            } else {
+                sh = anchor.sh;
+                rd.kk = anchor.kk;
+                rd.has_cand = anchor.cand;
+                rd.has_cblk = anchor.cblk;
+                try gpu.copyD2DAsync(dd, e.s.handle, pre, lp.anchor_pre, pb);
+                switch (lp.mode) {
+                    .zero => try gpu.copyD2DAsync(dd, e.s.handle, h, lp.anchor_h, hb),
+                    .r5a => {
+                        const ew = lp.entry orelse return error.NoLoopEntry;
+                        try loop_ops.entry(&lp.k, e.s, lp.anchor_h, h, ew, lp.e_mid, lp.e_stat, spare, R, c.hc, d);
+                        std.mem.swap(u64, &h, &spare);
+                    },
+                    .stock => return error.NoLoop,
+                }
+            }
+        }
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;
         if (try Probe.reanchor(probe, l, h, pre)) pending = null;
@@ -1095,13 +1168,17 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         // the attention mixes, the pending post fused in (pre_mix)
         h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
         try rd.mark(e, .mix_attn);
-        if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(l)) != null) {
+        if (v.pass == 0) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(l))) |_| {
             // one launch a tap, straight into its block of the taps buffer
             try tri_basic.tap(t, h, rd.taps + ntap * d * 2, c.dspark_taps.slice().len * d, R, d);
             ntap += 1;
-        }
+        };
         try Probe.check(probe, .attn_in, l, rd.x);
-        try attention(e, rd, ch, cs, rings, &sh, l);
+        const ring = if (v.pass == 1) blk: {
+            const lp = loop orelse return error.NoLoop;
+            break :blk lp.passRing(l) orelse return error.LoopNoPassRing;
+        } else rings[l];
+        try attention(e, rd, ch, cs, ring, &sh, l, v.lora, &lx);
         try rd.mark(e, .attn);
         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries
@@ -1113,7 +1190,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         h = try mix(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
-        try moe(e, rd, ch, l);
+        try moe(e, rd, ch, l, v.lora, next, loop);
         try rd.mark(e, .moe);
         try Probe.check(probe, .moe_out, l, rd.moeOut(e));
         try Probe.check(probe, .route_in, l, rd.gl);
