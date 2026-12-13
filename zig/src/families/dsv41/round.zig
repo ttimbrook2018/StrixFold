@@ -1140,7 +1140,9 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
                     .r5a => {
                         const ew = lp.entry orelse return error.NoLoopEntry;
                         try loop_ops.entry(&lp.k, e.s, lp.anchor_h, h, ew, lp.e_mid, lp.e_stat, spare, R, c.hc, d);
-                        if (cd_on) try gpu.copyD2DAsync(dd, e.s.handle, lp.anchor_h, h, hb);
+                        // Entry has consumed the prelude anchor. Reuse anchor_h for LoopCD's reference:
+                        // h is pass 0's core output s0 here. Depth 2's `first` and `prev` are both s0.
+                        if (cd_on) try gpu.copyD2DAsync(dd, e.s.handle, h, lp.anchor_h, hb);
                         std.mem.swap(u64, &h, &spare);
                     },
                     .stock => return error.NoLoop,

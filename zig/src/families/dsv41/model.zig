@@ -1213,7 +1213,10 @@ pub const Model = struct {
         }
         const ew = lp.entry orelse return error.NoLoopEntry;
         try loop_ops.entry(&lp.k, e.s, lp.anchor_h, ch.h, ew, lp.e_mid, lp.e_stat, ch.h_alt, n, c.hc, c.hidden);
-        if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
+        // Entry has consumed the prelude anchor. Reuse anchor_h for LoopCD's reference: after pass 0,
+        // ch.h is s0 (the first recurrent state), not h0 (the prelude state). Depth 2's `first` and
+        // `prev` references are both s0.
+        if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, ch.h, lp.anchor_h, hb);
         std.mem.swap(u64, &ch.h, &ch.h_alt);
     }
 
