@@ -20,7 +20,7 @@ serve_load() {
   # the loop adapter settings (PR 1): empty means the engine's default (depth 1 stock), and nothing leaks into the
   # rank's env -i environment unless it is set here; LOOP_* names match loop_adapter.zig
   LOOP_DEPTH=${LOOP_DEPTH:-} LOOP_ADAPTER=${LOOP_ADAPTER:-} LOOP_ZERO=${LOOP_ZERO:-}
-  LOOP_CD_OMEGA=${LOOP_CD_OMEGA:-} LOOP_CD_REF=${LOOP_CD_REF:-}
+  LOOP_CD_OMEGA=${LOOP_CD_OMEGA:-} LOOP_CD_REF=${LOOP_CD_REF:-} LOOP_MODE=${LOOP_MODE:-} LORA_FP32=${LORA_FP32:-}
   # in this order: a path may name one expanded before it ($BUNDLE)
   for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT ROCM_PATH LOOP_ADAPTER; do eval "$v=\"${!v}\""; done
   [ -z "$ROCM_PATH" ] || [ -d "$ROCM_PATH/lib" ] || die "ROCM_PATH has no lib/: $ROCM_PATH"
@@ -34,6 +34,10 @@ serve_load() {
   if [ -n "$LOOP_CD_REF" ]; then
     case ${LOOP_CD_REF,,} in prev|first) ;; *) die "LOOP_CD_REF must be prev (the default) or first, not $LOOP_CD_REF";; esac
   fi
+  if [ -n "$LOOP_MODE" ]; then
+    case ${LOOP_MODE,,} in always|off|think|effort_think|auto|effort) ;; *) die "LOOP_MODE must be always, off, think, effort_think, auto or effort (empty: always), not $LOOP_MODE";; esac
+  fi
+  case ${LORA_FP32:-0} in 0|1) ;; *) die "LORA_FP32 must be 0 or 1 (empty: 0, the fused BF16 path), not $LORA_FP32";; esac
   if [ "${LOOP_DEPTH:-1}" = 1 ]; then
     { [ -z "$LOOP_CD_OMEGA" ] || awk -v x="$LOOP_CD_OMEGA" 'BEGIN { exit !(x == 0) }'; } &&
       [ -z "$LOOP_CD_REF" ] || die "LoopCD (LOOP_CD_OMEGA or LOOP_CD_REF) needs LOOP_DEPTH=2"
@@ -284,6 +288,10 @@ serve_env() {
   [ -n "$LOOP_ZERO" ] && SERVE_ENV+=(LOOP_ZERO="$LOOP_ZERO")
   [ -n "$LOOP_CD_OMEGA" ] && SERVE_ENV+=(LOOP_CD_OMEGA="$LOOP_CD_OMEGA")
   [ -n "$LOOP_CD_REF" ] && SERVE_ENV+=(LOOP_CD_REF="$LOOP_CD_REF")
+  # the per-request loop policy (server chat.zig): always (unset), off, think, effort_think, auto, effort
+  [ -n "$LOOP_MODE" ] && SERVE_ENV+=(TF_DS_LOOP_MODE="$LOOP_MODE")
+  # the loop LoRA compute: 1 keeps the fp32 kernels (the reference arithmetic); empty/0: the fused BF16 path
+  [ -n "$LORA_FP32" ] && SERVE_ENV+=(TF_DS_LORA_FP32="$LORA_FP32")
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")

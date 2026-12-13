@@ -7,6 +7,7 @@ const Config = @import("config.zig").Config;
 const loop_adapter = @import("loop_adapter.zig");
 const loop_ops = @import("loop_ops.zig");
 const loop_lora = @import("loop_lora.zig");
+const loop_reference = @import("loop_reference.zig");
 const prompt = @import("prompt.zig");
 const weights = @import("weights.zig");
 
@@ -62,6 +63,7 @@ pub const Entry = loop_ops.EntryW;
 pub const Plan = struct {
     layer: usize = 0,
     entry: usize = 0,
+    bf16: usize = 0, // a layer's fused BF16 operands (Plan.weights includes lora_layers * bf16 when fused)
     weights: usize = 0,
     shared: usize = 0,
     rings: usize = 0,
@@ -157,6 +159,8 @@ const RegionAt = struct {
     sh_out: u64 = 0,
     e_mid: u64 = 0,
     e_stat: u64 = 0,
+    sh_tmp_g: u64 = 0,
+    sh_tmp_u: u64 = 0,
     scratch_from: usize = 0,
 };
 
@@ -182,10 +186,12 @@ fn regionLayout(c: *Carve, mode: Mode, d: Dims, world: usize, core_len: usize, s
     out.sh_out = c.take(rows_ * d.dim * 4);
     out.e_mid = c.take(rows_ * d.hc * d.entry_rank * 4);
     out.e_stat = c.take(rows_ * d.hc * 4 * 4);
+    out.sh_tmp_g = c.take(rows_ * il * 4);
+    out.sh_tmp_u = c.take(rows_ * il * 4);
     return out;
 }
 
-pub fn plan(mode: Mode, d: Dims, world: usize, core: [2]u32, coda: [2]u32, streams: usize, ring_bytes: usize, anchor_rows: usize, shared_bytes: usize) Plan {
+pub fn plan(mode: Mode, d: Dims, world: usize, core: [2]u32, coda: [2]u32, streams: usize, ring_bytes: usize, anchor_rows: usize, shared_bytes: usize, fused: bool) Plan {
     var p: Plan = .{};
     if (mode == .stock) return p;
     var lc: Carve = .{};
@@ -194,10 +200,13 @@ pub fn plan(mode: Mode, d: Dims, world: usize, core: [2]u32, coda: [2]u32, strea
     var ec: Carve = .{};
     _ = entryLayout(&ec, d);
     p.entry = ec.at;
+    var bc: Carve = .{};
+    _ = layerLayoutBf16(&bc, d, world);
+    p.bf16 = bc.at;
     const core_len = core[1] - core[0];
     const lora_layers = core_len + (coda[1] - coda[0]);
     if (mode == .r5a) {
-        p.weights = lora_layers * p.layer + p.entry;
+        p.weights = lora_layers * p.layer + p.entry + (if (fused) lora_layers * p.bf16 else 0);
         p.shared = shared_bytes;
     }
     var rc: Carve = .{};
@@ -225,6 +234,7 @@ pub const Shape = struct {
     anchor_rows: usize,
     cd_omega: f32 = 0,
     cd_ref: loop_adapter.CdRef = .prev,
+    fused: bool = true, // the fused BF16 LoRA (loop_lora.fusedFromEnv): bf16 A^T/B^T copies through hipBLAS
 };
 
 pub const Device = struct {
@@ -259,6 +269,9 @@ pub const Loop = struct {
     sh_out: u64 = 0,
     e_mid: u64 = 0,
     e_stat: u64 = 0,
+    sh_tmp_g: u64 = 0,
+    sh_tmp_u: u64 = 0,
+    fused: bool = false,
     anchor_rows: usize = 0,
     plan: Plan = .{},
     k: loop_ops.Kernels,
@@ -296,6 +309,45 @@ fn putF32(d: *const gpu.Driver, dst: u64, values: []const f32) !void {
 }
 
 /// [A1 | A2] [k, 2r] from two A [k, r] matrices, the packed lora_a layout of in_a and sh_a.
+/// A [k, r] f32 row-major -> the GEMM's bf16 w [r, k] (transposed: out[j * k + i] = bf16(a[i * r + j])).
+fn transposeBf16(a: []const f32, k: usize, r: usize, out: []u16) void {
+    for (0..k) |i| {
+        for (0..r) |j| {
+            out[j * k + i] = loop_reference.f32ToBf16(a[i * r + j]);
+        }
+    }
+}
+
+/// B [r, n] f32 -> the pre-scaled GEMM bf16 w [n, r]: out[j * r + i] = bf16(b[i * n + j] * scale).
+fn transposeBf16Scaled(b: []const f32, r: usize, n: usize, scale: f32, out: []u16) void {
+    for (0..r) |i| {
+        for (0..n) |j| {
+            out[j * r + i] = loop_reference.f32ToBf16(b[i * n + j] * scale);
+        }
+    }
+}
+
+/// a packed A [k, 2r] f32 (columns [a1 | a2]) -> the GEMM's bf16 w [2r, k] (transposed).
+fn transposePackedBf16(pair: []const f32, k: usize, r: usize, out: []u16) void {
+    for (0..k) |i| {
+        for (0..2 * r) |j| {
+            out[j * k + i] = loop_reference.f32ToBf16(pair[i * 2 * r + j]);
+        }
+    }
+}
+
+/// a single LoRA A [k, r] -> the GEMM's w [r, k] bf16 (transposed, unscaled).
+fn putA(d: *const gpu.Driver, dst: u64, a: []const f32, k: usize, r: usize, buf: []u16) !void {
+    transposeBf16(a, k, r, buf[0 .. r * k]);
+    try put(d, dst, std.mem.sliceAsBytes(buf[0 .. r * k]));
+}
+
+/// a single LoRA B [r, n] -> the pre-scaled GEMM w [n, r] bf16 (transposed).
+fn putB(d: *const gpu.Driver, dst: u64, b: []const f32, r: usize, n: usize, scale: f32, buf: []u16) !void {
+    transposeBf16Scaled(b, r, n, scale, buf[0 .. n * r]);
+    try put(d, dst, std.mem.sliceAsBytes(buf[0 .. n * r]));
+}
+
 fn packPair(a1: []const f32, a2: []const f32, out: []f32, k: usize, r: usize) void {
     for (0..k) |row| {
         @memcpy(out[row * 2 * r ..][0..r], a1[row * r ..][0..r]);
@@ -346,7 +398,47 @@ fn sharedViews(gpa: std.mem.Allocator, dev: Device, sc: *Carve, ex: *const weigh
     return out;
 }
 
-fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: LayerAt, sc: *Carve, li: usize, sh: Shape, lay: ?*const weights.Layer, d: Dims) !Layer {
+const LayerAtBf16 = struct {
+    in_a: u64,
+    wq_a_b: u64,
+    wkv_b: u64,
+    wq_b_a: u64,
+    wq_b_b: u64,
+    wo_a_a: u64,
+    wo_a_b: u64,
+    wo_b_a: u64,
+    wo_b_b: u64,
+    sh_a: u64,
+    w1_b: u64,
+    w3_b: u64,
+    w2_a: u64,
+    w2_b: u64,
+};
+
+/// One layer's fused BF16 operands: transposed A^T (n x k) and pre-scaled B^T (n x r) bf16 (2 bytes an element).
+fn layerLayoutBf16(c: *Carve, d: Dims, world: usize) LayerAtBf16 {
+    const r = d.lora_rank;
+    const gl = d.o_groups / world;
+    const il = d.inter / world;
+    return .{
+        .in_a = c.take(d.dim * 2 * r * 2),
+        .wq_a_b = c.take(d.q_rank * r * 2),
+        .wkv_b = c.take(d.head_dim * r * 2),
+        .wq_b_a = c.take(r * d.q_rank * 2),
+        .wq_b_b = c.take(d.heads / world * d.head_dim * r * 2),
+        .wo_a_a = c.take(gl * r * d.groupIn() * 2),
+        .wo_a_b = c.take(gl * d.o_rank * r * 2),
+        .wo_b_a = c.take(r * gl * d.o_rank * 2),
+        .wo_b_b = c.take(d.dim * r * 2),
+        .sh_a = c.take(d.dim * 2 * r * 2),
+        .w1_b = c.take(il * r * 2),
+        .w3_b = c.take(il * r * 2),
+        .w2_a = c.take(r * il * 2),
+        .w2_b = c.take(d.dim * r * 2),
+    };
+}
+
+fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: LayerAt, fat: ?LayerAtBf16, sc: *Carve, li: usize, sh: Shape, lay: ?*const weights.Layer, d: Dims) !Layer {
     var s: [sites.len]Slice = undefined;
     var n: usize = 0;
     defer for (s[0..n]) |*x| x.free(gpa);
@@ -362,6 +454,7 @@ fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: L
     const r = d.lora_rank;
     const packed_a = try gpa.alloc(f32, d.dim * 2 * r);
     defer gpa.free(packed_a);
+    // the fp32 operands (the reference arithmetic; decode windows and the LORA_FP32=1 gate)
     packPair(S.of(&s, .wq_a).a, S.of(&s, .wkv).a, packed_a, d.dim, r);
     try putF32(dev.d, at.in_a, packed_a);
     packPair(S.of(&s, .w1).a, S.of(&s, .w3).a, packed_a, d.dim, r);
@@ -378,6 +471,55 @@ fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: L
     try putF32(dev.d, at.w3_b, S.of(&s, .w3).b);
     try putF32(dev.d, at.w2_a, S.of(&s, .w2).a);
     try putF32(dev.d, at.w2_b, S.of(&s, .w2).b);
+    var fused: loop_lora.Fused = .{};
+    if (fat) |fb| {
+        // the fused BF16 operands (prompt chunks): the GEMM's w is the transposed operand -- A^T [n_cols, k] bf16
+        // (unscaled) and the pre-scaled B^T [n, rank] bf16 (scale folded in fp32 before RNE; 2.0 is exact).
+        const buf = try gpa.alloc(u16, @max(2 * r * d.dim, r * (d.heads / sh.world) * d.head_dim));
+        defer gpa.free(buf);
+        const scale = d.lora_scale;
+        packPair(S.of(&s, .wq_a).a, S.of(&s, .wkv).a, packed_a, d.dim, r);
+        transposePackedBf16(packed_a, d.dim, r, buf);
+        try put(dev.d, fb.in_a, std.mem.sliceAsBytes(buf[0 .. 2 * r * d.dim]));
+        packPair(S.of(&s, .w1).a, S.of(&s, .w3).a, packed_a, d.dim, r);
+        transposePackedBf16(packed_a, d.dim, r, buf);
+        try put(dev.d, fb.sh_a, std.mem.sliceAsBytes(buf[0 .. 2 * r * d.dim]));
+        const wqa = S.of(&s, .wq_a);
+        try putB(dev.d, fb.wq_a_b, wqa.b, r, wqa.n, scale, buf);
+        const wkv = S.of(&s, .wkv);
+        try putB(dev.d, fb.wkv_b, wkv.b, r, wkv.n, scale, buf);
+        const wqb = S.of(&s, .wq_b);
+        try putA(dev.d, fb.wq_b_a, wqb.a, wqb.k, r, buf);
+        try putB(dev.d, fb.wq_b_b, wqb.b, r, wqb.n, scale, buf);
+        const wob = S.of(&s, .wo_b);
+        try putA(dev.d, fb.wo_b_a, wob.a, wob.k, r, buf);
+        try putB(dev.d, fb.wo_b_b, wob.b, r, wob.n, scale, buf);
+        const w1 = S.of(&s, .w1);
+        try putB(dev.d, fb.w1_b, w1.b, r, w1.n, scale, buf);
+        const w3 = S.of(&s, .w3);
+        try putB(dev.d, fb.w3_b, w3.b, r, w3.n, scale, buf);
+        const w2 = S.of(&s, .w2);
+        try putA(dev.d, fb.w2_a, w2.a, w2.k, r, buf);
+        try putB(dev.d, fb.w2_b, w2.b, r, w2.n, scale, buf);
+        const wo = S.of(&s, .wo_a);
+        for (0..wo.groups) |g| {
+            try putA(dev.d, fb.wo_a_a + g * r * wo.k * 2, wo.a[g * wo.k * r ..][0 .. wo.k * r], wo.k, r, buf);
+            try putB(dev.d, fb.wo_a_b + g * wo.n * r * 2, wo.b[g * r * wo.n ..][0 .. r * wo.n], r, wo.n, scale, buf);
+        }
+        fused = .{
+            .in_a = fb.in_a,
+            .wq_a_b = fb.wq_a_b,
+            .wkv_b = fb.wkv_b,
+            .wq_b = .{ .a = fb.wq_b_a, .b = fb.wq_b_b, .k = @intCast(wqb.k), .n = @intCast(wqb.n) },
+            .wo_a_a = fb.wo_a_a,
+            .wo_a_b = fb.wo_a_b,
+            .wo_b = .{ .a = fb.wo_b_a, .b = fb.wo_b_b, .k = @intCast(wob.k), .n = @intCast(wob.n) },
+            .sh_a = fb.sh_a,
+            .w1_b = fb.w1_b,
+            .w3_b = fb.w3_b,
+            .w2 = .{ .a = fb.w2_a, .b = fb.w2_b, .k = @intCast(w2.k), .n = @intCast(w2.n) },
+        };
+    }
     const views: ?[3]weights.Linear = if (lay) |l| (if (l.shared) |shared| [3]weights.Linear{ shared.w1, shared.w3, shared.w2 } else try sharedViews(gpa, dev, sc, &l.experts, d, sh.world)) else null;
     const wq_b = S.of(&s, .wq_b);
     const wo_b = S.of(&s, .wo_b);
@@ -397,6 +539,7 @@ fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: L
         .sh_gate = if (views) |v| v[0] else undefined,
         .sh_up = if (views) |v| v[1] else undefined,
         .sh_down = if (views) |v| v[2] else undefined,
+        .fused = fused,
     };
 }
 
@@ -411,7 +554,7 @@ pub fn upload(gpa: std.mem.Allocator, mode: Mode, host: ?*const HostAdapter, d: 
     if (!(cr[0] < cr[1] and cr[1] <= d.layers and coda[0] == cr[1] and coda[1] <= d.layers)) return error.LoopCoreShape;
     const core_len: usize = cr[1] - cr[0];
     const sh_bytes = if (mode == .r5a) (if (dev.layers) |layers| try sharedBytes(layers, cr, coda) else 0) else 0;
-    const p = plan(mode, d, sh.world, cr, coda, sh.streams, sh.ring_bytes, sh.anchor_rows, sh_bytes);
+    const p = plan(mode, d, sh.world, cr, coda, sh.streams, sh.ring_bytes, sh.anchor_rows, sh_bytes, sh.fused);
     var l: Loop = .{
         .mode = mode,
         .core = cr,
@@ -421,6 +564,7 @@ pub fn upload(gpa: std.mem.Allocator, mode: Mode, host: ?*const HostAdapter, d: 
         .cd_omega = sh.cd_omega,
         .cd_ref = sh.cd_ref,
         .round = if (host) |h| h.meta.round else .oracle,
+        .fused = sh.fused,
         .anchor_rows = sh.anchor_rows,
         .plan = p,
         .k = dev.k,
@@ -449,17 +593,23 @@ pub fn upload(gpa: std.mem.Allocator, mode: Mode, host: ?*const HostAdapter, d: 
     l.sh_out = at.sh_out;
     l.e_mid = at.e_mid;
     l.e_stat = at.e_stat;
+    l.sh_tmp_g = at.sh_tmp_g;
+    l.sh_tmp_u = at.sh_tmp_u;
     if (mode == .r5a) {
         const h = host.?;
         var wc: Carve = .{ .base = wbase };
+        const fused_bytes = if (sh.fused) (coda[1] - cr[0]) * p.bf16 else 0;
+        var fc: Carve = .{ .base = wbase + p.weights - fused_bytes };
         var li = cr[0];
         while (li < coda[1]) : (li += 1) {
             const lay = if (dev.layers) |layers| &layers[li] else null;
-            l.layers[li] = try uploadLayer(gpa, dev, h, layerLayout(&wc, d, sh.world), &sc, li, sh, lay, d);
+            const fat: ?LayerAtBf16 = if (sh.fused) layerLayoutBf16(&fc, d, sh.world) else null;
+            l.layers[li] = try uploadLayer(gpa, dev, h, layerLayout(&wc, d, sh.world), fat, &sc, li, sh, lay, d);
         }
         std.debug.assert(sc.at == p.shared);
         const e = entryLayout(&wc, d);
-        std.debug.assert(wc.at == p.weights);
+        std.debug.assert(wc.at == p.weights - fused_bytes);
+        if (sh.fused) std.debug.assert(fc.at == fused_bytes);
         for ([4]u64{ e.gs, e.gm, e.a, e.b }, h.entry) |dst, src| try put(dev.d, dst, src);
         l.entry = e;
     }
@@ -479,6 +629,9 @@ pub fn CtxOf(l: *const Loop) Ctx {
         .sh_out = l.sh_out,
         .e_mid = l.e_mid,
         .e_stat = l.e_stat,
+        .sh_tmp_g = l.sh_tmp_g,
+        .sh_tmp_u = l.sh_tmp_u,
+        .fused = l.fused,
     };
 }
 
@@ -586,7 +739,7 @@ test "memory arithmetic matches the reference layout" {
     const d: Dims = .{};
     const ring: usize = (128 + 16) * 512 * 2;
     try std.testing.expectEqual(@as(usize, 147456), ring);
-    const p4 = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0);
+    const p4 = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, false);
     try std.testing.expectEqual(@as(usize, 1_251_328 * 4), p4.layer);
     try std.testing.expectEqual(@as(usize, 8_028_160), p4.entry);
     try std.testing.expectEqual(@as(usize, 88_113_152), p4.weights);
@@ -594,29 +747,34 @@ test "memory arithmetic matches the reference layout" {
     try std.testing.expectEqual(@as(usize, 12 * ring), p4.slot_rings);
     try std.testing.expectEqual(@as(usize, 83_886_080), p4.anchor_h);
     try std.testing.expectEqual(@as(usize, 32_768), p4.anchor_pre);
-    try std.testing.expectEqual(@as(usize, 524_288 + 14_155_776 + 41_943_040 + 4_325_376), p4.scratch);
+    try std.testing.expectEqual(@as(usize, 524_288 + 14_155_776 + 41_943_040 + 4_325_376 + 18_874_368), p4.scratch);
     try std.testing.expectEqual(@as(usize, 0), p4.pending);
-    try std.testing.expectEqual(@as(usize, 240_058_368), p4.total());
-    const p1 = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 1, ring, 2048, 0);
+    try std.testing.expectEqual(@as(usize, 258_932_736), p4.total());
+    const p1 = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 1, ring, 2048, 0, false);
     try std.testing.expectEqual(@as(usize, 1_769_472), p1.rings);
-    try std.testing.expectEqual(@as(usize, 234_749_952), p1.total());
-    const z = plan(.zero, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0);
+    try std.testing.expectEqual(@as(usize, 253_624_320), p1.total());
+    const z = plan(.zero, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, false);
     try std.testing.expectEqual(@as(usize, 0), z.weights);
     try std.testing.expectEqual(@as(usize, 84_049_920), z.pending);
     try std.testing.expectEqual(@as(usize, 175_046_656), z.total());
-    try std.testing.expectEqual(@as(usize, 0), plan(.stock, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0).total());
+    try std.testing.expectEqual(@as(usize, 0), plan(.stock, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, false).total());
+    // the fused BF16 operands: 16 layers (12 core + 4 coda here) of 14 transposed bf16 tensors, half the fp32 bytes
+    const pf = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, true);
+    try std.testing.expectEqual(@as(usize, 2_502_656), pf.bf16);
+    try std.testing.expectEqual(@as(usize, 88_113_152 + 16 * 2_502_656), pf.weights);
+    try std.testing.expectEqual(@as(usize, 258_932_736 + 16 * 2_502_656), pf.total());
 }
 
 test "admission adds weights and the whole region once, and rejects zero slots" {
     const d: Dims = .{};
-    const p = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 4, (128 + 16) * 512 * 2, 2048, 0);
+    const p = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 4, (128 + 16) * 512 * 2, 2048, 0, false);
     try std.testing.expectEqual(p.total() + 1000, try p.required(1000, 4));
     try std.testing.expectError(error.BadLoopSlots, p.required(1000, 0));
 }
 
 test "state keys bind base, adapter, depth, rank and world" {
     const d: Dims = .{};
-    const p = plan(.zero, d, 2, default_core, .{ 36, 40 }, 1, 147456, 2048, 0);
+    const p = plan(.zero, d, 2, default_core, .{ 36, 40 }, 1, 147456, 2048, 0, false);
     var l: Loop = .{ .mode = .zero, .core = default_core, .coda = .{ 36, 40 }, .scale = 0, .digest = 0, .plan = p, .k = undefined };
     const k0 = try stateKey(0x1234, &l, 0, 2);
     try std.testing.expect(StateKey.matches(k0, try stateKey(0x1234, &l, 0, 2)));

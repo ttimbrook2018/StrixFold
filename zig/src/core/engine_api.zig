@@ -74,6 +74,8 @@ pub const Request = struct {
     structure: ?Structure = null,
     /// Stop a short exact cycle while the think block is open.
     loop_guard: bool = false,
+    /// The recurrent-depth loop policy (stream.LoopPolicy: 0 always, 1 off, 2 think_only).
+    loop_policy: u8 = 0,
 };
 
 pub const Reason = enum { stop, length, cancelled, failed };

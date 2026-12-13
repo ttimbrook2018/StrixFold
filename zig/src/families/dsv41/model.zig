@@ -11,6 +11,7 @@ const Config = @import("config.zig").Config;
 const loop_adapter = @import("loop_adapter.zig");
 const loop_resident = @import("loop_resident.zig");
 const loop_ops = @import("loop_ops.zig");
+const loop_lora = @import("loop_lora.zig");
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
@@ -668,6 +669,10 @@ pub const Model = struct {
             for (c.engram_layers.slice()) |l| if (l >= c.layers / 2) return error.SplitEngramPastCut;
         }
         const caps = chunkCapsFor(m.split_min, m.prefill_chunk); // (the handshake's chunk_caps)
+        // the loop's shared-expert views (r5a) go through exl3_prefill.matmul: Chunk.init sizes its unpack workspace
+        prompt.loop_r5a = loop_mode == .r5a;
+        if (std.c.getenv("TF_LOOP_TRACE")) |v| prompt.loop_trace = std.mem.eql(u8, std.mem.span(v), "1");
+        errdefer prompt.loop_r5a = false;
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, m.gpa, caps[0], m.context_cap);
         // the second half shares every step-local scratch buffer with the first (the halves run sequentially on one stream)
@@ -691,6 +696,7 @@ pub const Model = struct {
                 .anchor_rows = chunk_rows,
                 .cd_omega = m.loop.cd_omega,
                 .cd_ref = m.loop.cd_ref,
+                .fused = loop_lora.fusedFromEnv(),
             };
             const dev = loop_resident.Device{ .d = d, .stream = m.stream, .arena = &m.arena, .k = m.loop_k orelse return error.LoopNotImplemented, .layers = m.w.layers };
             m.loop_resident = try loop_resident.upload(gpa, loop_mode, if (m.loop_host) |*h| h else null, loop_dims, dev, sh);
@@ -804,6 +810,7 @@ pub const Model = struct {
     }
 
     pub fn close(m: *Model) void {
+        prompt.loop_r5a = false;
         m.joinAhead();
         m.stream.synchronize() catch {};
         if (m.ev_head) |*ev| ev.deinit();
@@ -1199,9 +1206,9 @@ pub const Model = struct {
     /// the decoder's first layer). A chunk that reaches the head leaves the logits of its last row in ch.head_g and,
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head. pre_read: rank
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
-    pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
+    pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool, loop_on: bool) !bool {
         if (n == 0 or n > m.prefill_chunk or seq.len != start + n) return error.BadChunk;
-        if (m.loop_resident != null) {
+        if (m.loop_resident != null and loop_on) {
             // The loop path keeps stock's split geometry (two halves of at most prefill_chunk / 2), running each half
             // through the visit schedule in turn. The first half is encoder-only (its rows precede the replay cut);
             // the second carries the core and the head.
@@ -1608,8 +1615,13 @@ pub const Model = struct {
             return;
         }
         const ew = lp.entry orelse return error.NoLoopEntry;
+        prompt.tr(e, "entry_start");
         try loop_ops.entry(&lp.k, e.s, lp.anchor_h, ch.h, ew, lp.e_mid, lp.e_stat, ch.h_alt, n, c.hc, c.hidden);
-        if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
+        prompt.tr(e, "entry_done");
+        // Entry has consumed the prelude anchor. Reuse anchor_h for LoopCD's reference: after pass 0,
+        // ch.h is s0 (the first recurrent state), not h0 (the prelude state). Depth 2's `first` and
+        // `prev` references are both s0.
+        if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, ch.h, lp.anchor_h, hb);
         std.mem.swap(u64, &ch.h, &ch.h_alt);
     }
 
@@ -1661,7 +1673,9 @@ pub const Model = struct {
                     try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
                     ch.pending = false;
                 }
+                prompt.tr(e, "cd_start");
                 try loop_ops.loopCd(&lp.k, e.s, ch.h, lp.anchor_h, ch.h, lp.cd_omega, ch.n * c.hc, c.hidden);
+                prompt.tr(e, "cd_done");
             }
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
@@ -1703,14 +1717,19 @@ pub const Model = struct {
             if (pt) |t| try t.mark(m.stream, .mix_attn);
             const ring = if (v.pass == 0) m.ring_view[li] else (lp.passRing(li) orelse return error.LoopNoPassRing) + m.fill_slot * e.ringBytes();
             try prompt.attentionLo(e, ch, &m.view, &shared, li, ring, floor, kv_done != null and kv_done.? == li, v.lora, &lx);
+            prompt.tr(e, "attn_done");
             if (pt) |t| try t.mark(m.stream, .attn);
             if (ch.attn_world != 1) try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+            prompt.tr(e, "gather_a");
             if (pt) |t| try t.mark(m.stream, .gather_a);
             try prompt.ffnMixesWorld(e, ch, li, ch.attn_world);
+            prompt.tr(e, "mix_ffn");
             if (pt) |t| try t.mark(m.stream, .mix_ffn);
             try prompt.moeLora(e, ch, li, v.lora, &lx);
+            prompt.tr(e, "moe_done");
             if (pt) |t| try t.mark(m.stream, .moe);
             try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+            prompt.tr(e, "gather_m");
             if (pt) |t| try t.mark(m.stream, .gather_m);
             prompt.endLayer(ch);
         }
@@ -1988,7 +2007,7 @@ pub const Model = struct {
     /// ev_head so host verification overlaps absorbMany. `head`: the round's head mode (round.HeadMode, the caller's
     /// decision: .full when any row's consumer reads the full logits); TF_DS_HEAD_ARGMAX=off forces .full and =check runs
     /// the full gather beside the halves' merge and compares the two.
-    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode) !void {
+    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode, loop_on: bool) !void {
         const e = &m.eng;
         const R = rows.ids.len;
         m.read_ready = .none;
@@ -2002,7 +2021,7 @@ pub const Model = struct {
         m.rd.amax = m.amax;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        const lp = if (m.loop_resident) |*r| r else null;
+        const lp = if (loop_on) (if (m.loop_resident) |*r| r else null) else null;
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, lp, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         // check mode: argmaxRows over the full logits (the check's reference), after the round's own head work
         if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logitsAddr(R), m.vocab, m.vocab, R, m.amax_ref);

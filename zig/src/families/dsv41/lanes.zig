@@ -1349,7 +1349,7 @@ pub const Lanes = struct {
             if (f.start > 0 and s.isCancelled()) return error.Cancelled;
             const cf = try self.chunkBegin();
             const n = cf.n;
-            f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
+            f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read, cf.loop);
             f.start += n;
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
@@ -1423,7 +1423,7 @@ pub const Lanes = struct {
                 if (n > self.m.ch.cap and f.replay -| f.start < n -| ch2.cap) n = @min(n, model.chunk_rows);
             }
         }
-        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
+        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n), .loop = f.s.wantsLoop() };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
             try self.flush();
@@ -1538,10 +1538,14 @@ pub const Lanes = struct {
         // samples; anything that reads the full logits keeps the full gather. Rank 1 takes the same mode and `want`
         // from the frame.
         const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
+        // the round's recurrent-depth loop schedule: a shared round holds one loop group (engine.takeTurns), so the
+        // first stream's policy decides it (think_only: loop while its think block is open; stock T=1 elsewhere)
+        const loop_on = windows[0].stream.wantsLoop();
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
             try self.wire.int(gpa, u8, @intFromEnum(head));
             try self.wire.int(gpa, u32, @intCast(if (head == .candidates) want else 0));
+            try self.wire.int(gpa, u8, @intFromBool(loop_on));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
                 try self.wire.int(gpa, u64, w.base);
@@ -1560,7 +1564,7 @@ pub const Lanes = struct {
             .candidates => if (m.head_argmax == .check) .logits else .candidates,
             else => if (greedy) .argmax else .logits,
         };
-        try m.verify(rows, self.built.absorb[0..windows.len], read, head);
+        try m.verify(rows, self.built.absorb[0..windows.len], read, head, loop_on);
         const t2 = m.now();
         // the round's effective mode (HEAD_ARGMAX=off forces full, =check runs both paths)
         const actual = m.headMode();
@@ -2154,20 +2158,31 @@ const ChunkFrame = struct {
     n: usize,
     replay: usize,
     pre_read: bool,
+    loop: bool = false, // the loop schedule (depth 2) for this chunk's stream now (adaptive loop policy)
 
     fn write(f: ChunkFrame, w: *Wire, gpa: std.mem.Allocator) !void {
         try w.int(gpa, u64, f.start);
         try w.int(gpa, u32, @intCast(f.n));
         try w.int(gpa, u64, f.replay);
         try w.int(gpa, u8, @intFromBool(f.pre_read));
+        try w.int(gpa, u8, @intFromBool(f.loop));
     }
 
     fn read(r: *Reader) !ChunkFrame {
-        return .{ .start = @intCast(try r.int(u64)), .n = try r.int(u32), .replay = @intCast(try r.int(u64)), .pre_read = switch (try r.int(u8)) {
+        const start: usize = @intCast(try r.int(u64));
+        const n: usize = try r.int(u32);
+        const replay: usize = @intCast(try r.int(u64));
+        const pre_read: bool = switch (try r.int(u8)) {
             0 => false,
             1 => true,
             else => return error.BadFrame,
-        } };
+        };
+        const loop: bool = switch (try r.int(u8)) {
+            0 => false,
+            1 => true,
+            else => return error.BadFrame,
+        };
+        return .{ .start = start, .n = n, .replay = replay, .pre_read = pre_read, .loop = loop };
     }
 };
 
@@ -2750,7 +2765,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     if (oftenEnough(plan_diffs)) std.log.warn("lanes: step {d} rank 1: its Engram read-ahead plan for the chunk at {d} differs from rank 0's ({}); rank 0's orders the gathers ({d} such chunks so far)", .{ step - 1, f.start, f.pre_read, plan_diffs });
                 }
                 prompt.force_batch = false;
-                _ = m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read) catch |err| try refused(m, err);
+                _ = m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read, f.loop) catch |err| try refused(m, err);
             },
             .verify => {
                 const nw = try r.int(u32);
@@ -2760,6 +2775,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const head: round.HeadMode = @enumFromInt(hv);
                 const want = try r.int(u32);
                 if (want > sampling.max_candidates) return error.BadFrame;
+                const loop_on = try r.int(u8) != 0;
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
                     const s: usize = try r.int(u32);
@@ -2773,7 +2789,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 try r.end();
                 var rows = try built.build(gpa, &seqs, wins[0..nw]);
                 rows.want = want;
-                m.verify(rows, built.absorb[0..nw], .none, head) catch |err| try refused(m, err);
+                m.verify(rows, built.absorb[0..nw], .none, head, loop_on) catch |err| try refused(m, err);
                 if (m.prof) {
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
@@ -3686,6 +3702,7 @@ test "after a cut-in both ranks stand on the paused pass's slot, extent and ids 
     for ([_]*lanes.Stream{ &long, &short }, [_]usize{ 1, 0 }, [_]usize{ 3 * c, 2 * c + c / 2 }) |s, slot, len| {
         s.images = &.{};
         s.prompt_len = @intCast(len);
+        s.loop_policy = .always;
         try ln.seqs[slot].resize(gpa, len);
         for (ln.seqs[slot].items, 0..) |*q, i| q.* = @intCast((i * 31 + slot) % 1000);
     }
@@ -3740,7 +3757,7 @@ test "after a cut-in both ranks stand on the paused pass's slot, extent and ids 
     try std.testing.expectEqual(Kind.fill_chunk, try r1.take());
     try std.testing.expectEqual(@as(usize, 1), r1.slot);
     try std.testing.expectEqual(cf, r1.chunk);
-    try std.testing.expectEqual(ChunkFrame{ .start = c, .n = c, .replay = 3 * c - 128, .pre_read = false }, cf);
+    try std.testing.expectEqual(ChunkFrame{ .start = c, .n = c, .replay = 3 * c - 128, .pre_read = false, .loop = true }, cf);
     try passOn(&m0, 1, base[1], ln.seqs[1].items);
     try passOn(&m1, 1, base[1], r1.seqs[1].items);
     try std.testing.expectEqualSlices(i32, ln.seqs[1].items, r1.seqs[1].items);
@@ -3804,6 +3821,8 @@ const ImageRig = struct {
         t.long.prompt_len = len;
         t.short.images = &.{};
         t.short.prompt_len = c / 2;
+        t.long.loop_policy = .always;
+        t.short.loop_policy = .always;
         try t.ln.seqs[1].resize(gpa, len);
         for (t.ln.seqs[1].items, 0..) |*q, i| q.* = @intCast((i * 31 + 1) % 1000);
         for (spans) |sp| @memset(t.ln.seqs[1].items[sp.at..][0..sp.len], -1);

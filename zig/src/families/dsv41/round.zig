@@ -1409,8 +1409,10 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
             const head: u8 = if (probe != null or two2d(e) != null) 0 else @intFromEnum(rd.head);
             // a candidate round's kernel launch carries `want`, so its captures are keyed by it too
             const want: u8 = if (head == @intFromEnum(HeadMode.candidates) or head == @intFromEnum(HeadMode.check_candidates)) rd.want else 0;
-            // the loop schedule (depth 2) is a different stretch: its captures are keyed by it (bit 7 of mode)
-            const mode: u8 = if (loop != null) 0x80 else 0;
+            // the loop schedule (depth 2) changes only a stretch that schedules the recurrent core (the turn, pass 1,
+            // coda LoRA, LoopCD): prelude-only stretches (no core) share the stock round's graphs (key bit 7)
+            const stretch_loops = if (loop) |lp| (li <= lp.core[0] and lp.core[1] <= end) else false;
+            const mode: u8 = if (stretch_loops) 0x80 else 0;
             try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .head = head, .want = want, .mode = mode }, e, rd, ch, cs, rings, loop, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, loop, &cy, li, end, probe);
@@ -1503,7 +1505,9 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
                     .r5a => {
                         const ew = lp.entry orelse return error.NoLoopEntry;
                         try loop_ops.entry(&lp.k, e.s, lp.anchor_h, h, ew, lp.e_mid, lp.e_stat, spare, R, c.hc, d);
-                        if (cd_on) try gpu.copyD2DAsync(dd, e.s.handle, lp.anchor_h, h, hb);
+                        // Entry has consumed the prelude anchor. Reuse anchor_h for LoopCD's reference:
+                        // h is pass 0's core output s0 here. Depth 2's `first` and `prev` are both s0.
+                        if (cd_on) try gpu.copyD2DAsync(dd, e.s.handle, h, lp.anchor_h, hb);
                         std.mem.swap(u64, &h, &spare);
                     },
                     .stock => return error.NoLoop,

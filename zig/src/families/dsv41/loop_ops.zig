@@ -16,6 +16,11 @@ pub fn packedHalf(t: u64, half: u1) u64 {
     return t + @as(u64, half) * lora_rank * 4;
 }
 
+/// The same half of a packed bf16 t [rows, 2*rank] (the fused path's A operand, rank bf16 elements each half).
+pub fn packedHalfBf16(t: u64, half: u1) u64 {
+    return t + @as(u64, half) * lora_rank * 2;
+}
+
 pub const XKind = enum(i32) { bf16 = 0, f32 = 1 };
 pub const OutKind = enum(i32) { bf16 = 0, f32 = 1, local_bf16 = 2 };
 

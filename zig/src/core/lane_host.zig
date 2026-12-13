@@ -121,6 +121,9 @@ pub const LaneHost = struct {
         fn kept(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
             const job: *Job = @ptrCast(@alignCast(ptr));
             job.reported(); // before a keep can evict the entry the pass restored
+            // a stock (T=1) chunk writes no loop pass-1 rings: its state must not be kept for a T=2 resume (adaptive
+            // loop policy: think_only/off per request). Looped states serve both (their pass-0 ring is the stock ring).
+            if (!s.wantsLoop()) return;
             if (job.request.images.len > 0 and job.key == null) return; // keyed by tokens: an image's are its placeholder's
             const store = job.host.cache orelse return;
             job.host.cache_lock.lockUncancelable(job.host.io);
@@ -535,6 +538,7 @@ pub const LaneHost = struct {
                 .think_close = r.think_close,
                 .think_end = if (r.think_end) |t| t else -1,
                 .loop_guard = r.loop_guard,
+                .loop_policy = switch (r.loop_policy) { 1 => .off, 2 => .think_only, else => .always },
                 .chunks = r.chunks,
                 .reuse = .{},
                 .images = r.images,
@@ -673,6 +677,7 @@ pub const LaneHost = struct {
             .think_close = r.think_close,
             .think_end = if (r.think_end) |t| t else -1,
             .loop_guard = r.loop_guard,
+            .loop_policy = switch (r.loop_policy) { 1 => .off, 2 => .think_only, else => .always },
             .chunks = r.chunks,
             .reuse = reuse,
             .images = r.images,

@@ -526,32 +526,20 @@ pub const fused_max_wgs: usize = 120;
 /// before_down nothing waits before down. On HIP kits with grouped_cp_fused and sc.fused_ctl != 0, two launches
 /// (decode_prep + persistent grouped_cp_fused); otherwise three launches (decode_prep, gate/up, down).
 pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
-    const r_fused = range(@min(ex.k2_gu[0], ex.k2_d[0]), @max(ex.k2_gu[1], ex.k2_d[1]));
-    if (sc.fused_ctl != 0) if (k.cp_fused[r_fused]) |kf| {
-        var pair = try decodeFusedLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
-        try gpu.launch.launch(k.decode_prep, pair.prep.cfg, s, &pair.prep.args);
-        try gpu.launch.launch(kf, pair.fused.cfg, s, &pair.fused.args);
-        return;
-    };
-    var ls = try decodeLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
-    var fs: [3]gpu.Function = undefined;
-    for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
-        .prep => k.decode_prep,
-        .gate_up => k.cp[l.range][0] orelse return error.MissingKernel,
-        .down => k.cp[l.range][1] orelse return error.MissingKernel,
-    };
-    for (&ls, fs) |*l, f| try gpu.launch.launch(f, l.cfg, s, &l.args);
+    return decodeOpts(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit, 0, true);
 }
 
 /// `decode` with the combine's `add` (fp32 [R, D], 0 none) and `store_y`: the loop adapter's LoRA visits route with
 /// shared_id past the table and pass add = the shared expert's output and store_y = false (an unrouted slot adds zero).
-/// The fused two-launch pair hardcodes add=0/store_y=1, so it is used only for the stock case (add == 0 and store_y),
-/// when its shape gate allows; otherwise this is the three-launch path (decodeLaunchesOpts), which carries both args.
+/// Both reach the fused two-launch pair too (decode_prep's epilogue args and grouped_cp_fused's DecodeEpi carry them:
+/// its epilogue reads ep.store_y and ep.add), so a loop visit routes through the same persistent kernel as stock; the
+/// three-launch path (decodeLaunchesOpts) is the fallback when the fused shape gate refuses.
 pub fn decodeOpts(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64, store_y: bool) !void {
-    if (add == 0 and store_y and sc.fused_ctl != 0) {
+    if (sc.fused_ctl != 0) {
         const r_fused = range(@min(ex.k2_gu[0], ex.k2_d[0]), @max(ex.k2_gu[1], ex.k2_d[1]));
         if (k.cp_fused[r_fused]) |kf| {
-            if (decodeFusedLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit)) |pair| {
+            if (decodeFusedLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit, add, store_y)) |p0| {
+                var pair = p0;
                 try gpu.launch.launch(k.decode_prep, pair.prep.cfg, s, &pair.prep.args);
                 try gpu.launch.launch(kf, pair.fused.cfg, s, &pair.fused.args);
                 return;
@@ -569,7 +557,7 @@ pub fn decodeOpts(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Dec
 }
 
 /// decode's persistent fused two-launch pair (decode_prep + grouped_cp_fused).
-pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !struct { prep: DecodeLaunch, fused: FusedDecodeLaunch } {
+pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64, store_y: bool) !struct { prep: DecodeLaunch, fused: FusedDecodeLaunch } {
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = ex.count;
@@ -590,8 +578,8 @@ pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_str
     for ([_]usize{ d, slots, e, r }) |v| i32a(&prep, v);
     for ([_]u64{ sc.ids, sc.count, sc.members }) |v| prep.add(v);
     i32a(&prep, r);
-    for ([_]u64{ wts, sc.y, 0, out }) |v| prep.add(v);
-    for ([_]usize{ d, 1 }) |v| i32a(&prep, v);
+    for ([_]u64{ wts, sc.y, add, out }) |v| prep.add(v);
+    for ([_]usize{ d, @intFromBool(store_y) }) |v| i32a(&prep, v);
     prep.add(sc.epoch);
     const prep_warps = prep_threads / 32;
     const blocks = 1 + (p * (d / 128) * 2 + prep_warps - 1) / prep_warps;
@@ -613,7 +601,9 @@ pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_str
         .svh_d = ex.svh_d,
         .y = sc.y,
         .wts = wts,
+        .add = add,
         .out = out,
+        .store_y = @intFromBool(store_y),
         .cnt = sc.cnt_gu,
         .ready = sc.ready,
         .ready_cnt = sc.ready_cnt,
@@ -772,14 +762,14 @@ test "a TP2 DeepSeek-V4.1 rank's decode scratch and windows" {
     _ = try decodeLaunches(ex, small, 0, 5120, 0, 0, 0, 8, 10);
     // persistent fused decode: capped at 120 resident WGs (3 WGs/CU on gfx1151), spans union of gu & down K2 ranges
     small.fused_ctl = 0x1000;
-    const fl = try decodeFusedLaunches(ex, small, 0, 5120, 0, 0, 0, 8, 10);
+    const fl = try decodeFusedLaunches(ex, small, 0, 5120, 0, 0, 0, 8, 10, 0, true);
     try std.testing.expectEqual(@as(usize, 1), fl.fused.range);
     try std.testing.expectEqual(@as(u32, fused_max_wgs), fl.fused.cfg.grid.x);
     try std.testing.expectEqual(@as(u32, 128), fl.fused.cfg.block.x);
     var ex_mtp = ex;
     ex_mtp.k2_d = .{ 8, 12 };
     ex_mtp.strips = true;
-    const fl_mtp = try decodeFusedLaunches(ex_mtp, small, 0, 5120, 0, 0, 0, 1, 10);
+    const fl_mtp = try decodeFusedLaunches(ex_mtp, small, 0, 5120, 0, 0, 0, 1, 10, 0, true);
     try std.testing.expectEqual(@as(usize, 2), fl_mtp.fused.range);
     try std.testing.expectEqual(@as(u32, fused_max_wgs), fl_mtp.fused.cfg.grid.x);
     const ep_ptr = std.mem.bytesAsValue(DecodeEpi, fl_mtp.fused.args.storage[fl_mtp.fused.args.offsets[20]..][0..@sizeOf(DecodeEpi)]);
