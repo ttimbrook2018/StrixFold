@@ -29,10 +29,10 @@ pub const fused_min_rows: usize = 64;
 
 /// One core/coda layer's resident adapter. wq_a and wkv share one packed lora_a; so do shared w1 and w3.
 pub const Layer = struct {
-    in_a: u64, // f32 [D, 32] = [wq_a.A | wkv.A]
+    in_a: u64, // f32 [D, 32] = [wq_a.A | wkv.A] (zero when fused: unused)
     wq_a_b: u64,
     wkv_b: u64,
-    wq_b: Pair, // A [q_rank, 16] whole, B [16, local heads * head_dim]
+    wq_b: Pair, // A [q_rank, 16] whole, B [16, local heads * head_dim]; .a/.b zero when fused, .k/.n kept
     wo_a_a: u64, // [local groups][group_in, 16]
     wo_a_b: u64, // [local groups][16, o_rank]
     wo_b: Pair, // A [local groups * o_rank, 16], B [16, D]
@@ -43,7 +43,8 @@ pub const Layer = struct {
     sh_gate: weights.Linear = undefined, // the base shared expert's views, in exl3_linear's strips layout
     sh_up: weights.Linear = undefined,
     sh_down: weights.Linear = undefined,
-    /// the fused BF16 operands (uploaded when fusedFromEnv(); zero when LORA_FP32=1)
+    /// the fused BF16 operands (uploaded when fusedFromEnv(); zero when LORA_FP32=1). They serve hipBLAS on prompt
+    /// chunks and the loop kernels' bf16_t mode on decode windows, so the fp32 copies are not uploaded when fused.
     fused: Fused = .{},
 };
 
@@ -62,8 +63,14 @@ pub const Ctx = struct {
     // ch.pa are 0 in_place); 0 when the chunk has them.
     sh_tmp_g: u64 = 0,
     sh_tmp_u: u64 = 0,
-    /// true: the fused BF16 path (pre-scaled bf16 A^T/B^T copies through hipBLAS GemmEx / GemmStridedBatchedEx:
-    /// 14 GEMMs a layer); false: the fp32 loop kernels (the reference arithmetic, TF_DS_LORA_FP32=1).
+    // the shared expert's split-K counters (two grouped slots each: int32 [2 * 8 * N/128], zeroed at upload, left
+    // zero by each launch); prompt.Chunk.init's table holds only the checkpoint's own linears.
+    sh_cnt_g: u64 = 0,
+    sh_cnt_u: u64 = 0,
+    sh_cnt_d: u64 = 0,
+    /// true: the fused BF16 path (pre-scaled bf16 A^T/B^T copies through hipBLAS GemmEx / GemmStridedBatchedEx on
+    /// prompt chunks, the loop kernels' bf16_t mode on decode windows); false: fp32 operands and kernels (the
+    /// reference arithmetic, TF_DS_LORA_FP32=1).
     fused: bool = false,
 };
 
@@ -73,4 +80,14 @@ pub fn fusedFromEnv() bool {
     const s = std.mem.span(v);
     if (s.len == 0) return true;
     return !(std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true"));
+}
+
+/// TF_DS_LORA_DECODE_BF16: "1"/"true" lets decode windows read the fused transposed bf16 operands too. Default off:
+/// the 1214-loop adapter files are F32, and rounding them to bf16 for decode dropped Agentic19 at serving params
+/// from 17/19 (fp32 decode) to 13/19; prompt chunks still use the fused BF16 GEMMs when fusedFromEnv().
+pub fn decodeBf16FromEnv() bool {
+    const v = std.c.getenv("TF_DS_LORA_DECODE_BF16") orelse return false;
+    const s = std.mem.span(v);
+    if (s.len == 0) return false;
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
 }

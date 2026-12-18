@@ -713,6 +713,7 @@ pub const Snap = struct {
     wanted: u64 = 0, // when a request first waited for the live stream that holds these rows (placeKept; 0: none)
     end: usize = 0, // the extent end of the stream that kept it (placement holds [base, end) back while room allows)
     path: u64 = 0, // its key ids [0, at) hashed (pathKey): keptOver tells this prompt's own longer states from others'
+    has_pass1: bool = false, // its pass-1 core rings are valid for a T=2 resume (a looped request saved it)
 };
 
 /// Kept states this long or longer say so in the log when they go stale (their prompts then run again from 0).
@@ -745,6 +746,7 @@ const Refusal = enum {
     off_chunk, // it is not at a chunk end
     near_end, // the prompt ends within the window past it: its replay starts before the state
     images, // the prompt has images but no cache key: it runs whole and keeps nothing
+    stock_state, // it was kept by a stock (T=1) request: no pass-1 rings for a looped (T=2) resume
 
     fn says(r: Refusal) []const u8 {
         return switch (r) {
@@ -754,6 +756,7 @@ const Refusal = enum {
             .off_chunk => "it is not at a chunk end",
             .near_end => "the prompt ends within the window past it",
             .images => "the prompt has images but no cache key",
+            .stock_state => "it was kept by a non-looped request",
         };
     }
 };
@@ -1166,12 +1169,14 @@ pub const Lanes = struct {
         if (s.reuse.saved) |p| {
             const sn: *Snap = @ptrCast(@alignCast(p));
             // (a prompt with images and no cache key from the host: it runs whole and keeps nothing)
-            const refusing: ?Refusal = if (!keyed) .images else self.refusal(sn, len);
+            const want_pass1 = s.wantsLoop() and self.m.loop_resident != null;
+            const refusing: ?Refusal = if (!keyed) .images else if (want_pass1 and !sn.has_pass1) .stock_state else self.refusal(sn, len);
             // a cut-in reads what the host counted, or waits for the paused pass (sf-disk's): no frame sent yet
             if (refusing != null and self.held != null) return error.KeptStateLost;
             if (refusing) |r| {
                 noteRefusal(sn, len, r, if (self.disk != null) "it runs from 0 or from a state on disk" else "it runs from 0");
-                s.reuse_failed = true;
+                // a stock state is not this looped request's: keep it in the store for a stock resume, not a failure
+                s.reuse_failed = r != .stock_state;
                 why = r.says();
             } else kept = sn;
         }
@@ -1207,8 +1212,7 @@ pub const Lanes = struct {
             const detail: []const u8 = (if (kept) |sn| (if (moved)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d}, moved from {d}; {d} other stream(s) live", .{ size, sn.id, sn.at, sn.base, nt })
             else
-                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt }))
-            else if (disk_k > 0)
+                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt })) else if (disk_k > 0)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes disk state at {d}; {d} other stream(s) live", .{ size, disk_k * model.chunk_rows, nt })
             else
                 std.fmt.bufPrint(&rb, ", {d} rows; from 0: {s}; {d} other stream(s) live", .{ size, why, nt })) catch "";
@@ -1543,7 +1547,7 @@ pub const Lanes = struct {
         const loop_on = windows[0].stream.wantsLoop();
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
-            try self.wire.int(gpa, u8, @intFromEnum(head));
+            try self.wire.int(gpa, u8, @backingInt(head));
             try self.wire.int(gpa, u32, @intCast(if (head == .candidates) want else 0));
             try self.wire.int(gpa, u8, @intFromBool(loop_on));
             for (wins[0..windows.len]) |w| {
@@ -1899,7 +1903,7 @@ pub const Lanes = struct {
         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
-        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .path = pathKey(key[0..at], s.cache_spans), .buf = try gpu.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()) };
+        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .path = pathKey(key[0..at], s.cache_spans), .has_pass1 = s.wantsLoop() or self.m.loop_resident == null, .buf = try gpu.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()) };
         errdefer sn.buf.free();
         try self.snaps.append(self.gpa, sn);
         errdefer _ = self.snaps.pop(); // (the errdefers above free it: the list must not keep it)
@@ -1914,8 +1918,9 @@ pub const Lanes = struct {
             self.sendDrop(sn.id) catch {};
             return err;
         };
-        // sf-disk: the kept state to disk too (its blocks mostly streamed already); never this keep's failure
-        if (self.passDisk()) |d| self.diskSave(d, sn, l.slot, at) catch |err| {
+        // sf-disk: the kept state to disk too (its blocks mostly streamed already); never this keep's failure. On a
+        // loop-capable model a stock snapshot has no pass-1 rings, so only looped states go to the shared disk tier.
+        if (self.passDisk()) |d| if (s.wantsLoop() or self.m.loop_resident == null) self.diskSave(d, sn, l.slot, at) catch |err| {
             if (broken(err)) ended(err) else d.line("event=save result=failed reason={s} tokens={d}", .{ @errorName(err), at });
         };
         return sn;
@@ -2077,11 +2082,11 @@ pub const Lanes = struct {
         var rb: [16]u8 = undefined;
         const got = try self.peer.?.recv(&rb);
         if (got.len != 1 or got[0] > 2) return error.BadFrame;
-        const theirs: pd.Load = @enumFromInt(got[0]);
+        const theirs: pd.Load = @fromBackingInt(@intCast(got[0]));
         const out = pd.Outcome.of(mine, theirs);
         if (try self.begin(.disk_outcome)) {
             try self.wire.key(self.gpa, key);
-            try self.wire.int(self.gpa, u8, @intFromEnum(out));
+            try self.wire.int(self.gpa, u8, @backingInt(out));
             try self.flush();
         }
         d.finish(key, out);
@@ -2771,8 +2776,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const nw = try r.int(u32);
                 if (nw == 0 or nw > max_streams) return error.BadFrame;
                 const hv = try r.int(u8);
-                if (hv > @intFromEnum(round.HeadMode.check_candidates)) return error.BadFrame;
-                const head: round.HeadMode = @enumFromInt(hv);
+                if (hv > @backingInt(round.HeadMode.check_candidates)) return error.BadFrame;
+                const head: round.HeadMode = @fromBackingInt(@intCast(hv));
                 const want = try r.int(u32);
                 if (want > sampling.max_candidates) return error.BadFrame;
                 const loop_on = try r.int(u8) != 0;
@@ -2915,14 +2920,14 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const st: pd.Load = if (held.disk) |d| d.load(s, base, key, k, &bytes) else .bad;
                 if (held.disk) |d| d.line("event=load result={s} tokens={d} bytes={d} ms={d} key={s}", .{ @tagName(st), k * model.chunk_rows, bytes, (m.now() - t0) / std.time.ns_per_ms, &pd.short(key) });
                 try held.healthy(m);
-                try peer.send(&.{@intFromEnum(st)}); // rank 0 waits for it, whatever happened here
+                try peer.send(&.{@backingInt(st)}); // rank 0 waits for it, whatever happened here
             },
             .disk_outcome => {
                 const key = try r.key();
                 const v = try r.int(u8);
                 try r.end();
                 if (v > 2) return error.BadFrame;
-                if (held.disk) |d| d.finish(key, @enumFromInt(v));
+                if (held.disk) |d| d.finish(key, @fromBackingInt(@intCast(v)));
             },
             .fill_pause => {
                 try r.end();
@@ -3562,7 +3567,7 @@ const Rank1 = struct {
     fn take(f: *Rank1) !Kind {
         const gpa = std.testing.allocator;
         var r: Reader = .{ .b = try f.peer.recvSpin(f.buf, 0) };
-        const kind: Kind = @enumFromInt(try r.int(u8));
+        const kind: Kind = @fromBackingInt(@intCast(try r.int(u8)));
         try std.testing.expectEqual(f.step, try r.int(u64));
         f.step += 1;
         const was_aside = f.passes.aside;

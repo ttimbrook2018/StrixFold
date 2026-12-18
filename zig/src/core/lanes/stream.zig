@@ -255,7 +255,7 @@ pub const Stream = struct {
             .think_budget = spec.think_budget,
             .think_close = spec.think_close,
             .think_end = spec.think_end,
-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
+            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0) or (spec.loop_policy == .think_only and spec.think_close.len > 0 and spec.think_end >= 0)),
             .loop_guard = spec.loop_guard,
             .loop_policy = spec.loop_policy,
             .chunks = spec.chunks,
@@ -454,6 +454,18 @@ test "loop guard sees a long sentence cycle (29 tokens) and not one past the lon
             try std.testing.expect(s.loop_period == null and s.think_open);
         }
     }
+}
+
+test "think_only opens the think block without a guard or budget and closes at its marker" {
+    const gpa = std.testing.allocator;
+    var s = try Stream.init(gpa, .{ .id = "think", .prompt = &.{1}, .max_new = 64, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .loop_policy = .think_only });
+    defer s.deinit(gpa);
+    try std.testing.expect(s.think_open);
+    try std.testing.expect(s.wantsLoop());
+    _ = try s.commit(gpa, &.{12});
+    try std.testing.expect(s.think_open and s.wantsLoop());
+    _ = try s.commit(gpa, &.{91});
+    try std.testing.expect(!s.think_open and !s.wantsLoop());
 }
 
 test "loop guard fires, closes thinking, and latches once" {

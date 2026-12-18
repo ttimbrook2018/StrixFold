@@ -7,9 +7,15 @@
  * loop.lora_a: t[g][r][c] = sum_k f32(x[r, g*x_gstride + k]) * A[g][k][c] for c < C (16 or 32). A tile is four rows,
  * 256 threads: lane t accumulates k = t, t + 256, ... in order with fmaf, the 32 lanes reduce by xor shuffles
  * 16..1, and the eight warps are summed in wave order. A row's arithmetic depends on k and C alone, not on the
- * tile's row count or its place in it. lora_b's rows are independent.
+ * tile's row count or its place in it. The grid's z dimension splits the C output columns into tiles of two (8 or
+ * 16 workgroups per row tile): small decode row counts fill more CUs, each column's reduction is unchanged.
+ * a_kind 0 reads the reference fp32 A[g][k][c]; a_kind 1 reads the fused path's transposed bf16 A^T[g][c][k]
+ * (unscaled; the same buffer hipBLAS reads), converting each weight to f32 before the fma. lora_b's rows are
+ * independent.
  *
- * loop.lora_b: v = scale * sum_{i<16} fmaf(t[g][r][i], B[g][i][n]) in i order. out_kind 0 (bf16, the oracle's
+ * loop.lora_b: v = scale * sum_{i<16} fmaf(t[g][r][i], B[g][i][n]) in i order. b_kind 0 reads the reference fp32
+ * B[g][i][n]; b_kind 1 reads the fused path's transposed, pre-scaled bf16 B^T[g][n][i] (scale folded into the bf16
+ * upload; for R5-A's scale 2.0 the scaling is exact) and uses v = sum directly. out_kind 0 (bf16, the oracle's
  * rounding): out = bf16(f32(out) + f32(bf16(v))); out_kind 1 (fp32, trainer/partial): out = out + v; out_kind 2
  * (bf16, a row-parallel rank's narrowed local delta): out = bf16(v). The third form feeds loop.reduce_add, so
  * row-parallel wo_b and shared w2 reduce bf16 local deltas before adding the reduced base projection.
@@ -56,29 +62,34 @@ __device__ __forceinline__ float tf_ds_loop_warp_sum(float v) {
     return v;
 }
 
+#define TF_DS_LOOP_LORA_A_COLS 2
+
 template <int C>
-__device__ __forceinline__ void tf_ds_loop_lora_a_body(const void* x, int64_t ldx, int32_t x_kind, const float* A,
-                                                       int32_t K, float* t, int32_t R, int64_t x_gstride,
-                                                       int64_t a_gstride) {
-    __shared__ float red[8][4 * C];
+__device__ __forceinline__ void tf_ds_loop_lora_a_body(const void* x, int64_t ldx, int32_t x_kind, const void* A,
+                                                       int32_t a_kind, int32_t K, float* t, int32_t R,
+                                                       int64_t x_gstride, int64_t a_gstride) {
+    __shared__ float red[8][4 * TF_DS_LOOP_LORA_A_COLS];
     const int32_t g = blockIdx.y;
+    const int32_t col0 = blockIdx.z * TF_DS_LOOP_LORA_A_COLS;
     const int32_t r0 = blockIdx.x * 4;
     const int32_t tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const float* a = A + (int64_t)g * a_gstride;
-    float acc[4][C];
+    const tf_ds_loop_bf16* at = reinterpret_cast<const tf_ds_loop_bf16*>(A) + (int64_t)g * a_gstride;
+    const float* af = reinterpret_cast<const float*>(A) + (int64_t)g * a_gstride;
+    float acc[4][TF_DS_LOOP_LORA_A_COLS];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
-        for (int c = 0; c < C; ++c) acc[i][c] = 0.0f;
+        for (int c = 0; c < TF_DS_LOOP_LORA_A_COLS; ++c) acc[i][c] = 0.0f;
     for (int32_t k = tid; k < K; k += 256) {
         float xv[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i)
             xv[i] = (r0 + i < R) ? tf_ds_loop_load(x, x_kind, (int64_t)(r0 + i) * ldx + (int64_t)g * x_gstride + k) : 0.0f;
-        const float* ar = a + (int64_t)k * C;
 #pragma unroll
-        for (int c = 0; c < C; ++c) {
-            const float av = ar[c];
+        for (int c = 0; c < TF_DS_LOOP_LORA_A_COLS; ++c) {
+            const int32_t col = col0 + c;
+            const float av = a_kind == 1 ? tf_ds_loop_bf16_float(at[(int64_t)col * K + k])
+                                         : af[(int64_t)k * C + col];
 #pragma unroll
             for (int i = 0; i < 4; ++i) acc[i][c] = __fmaf_rn(xv[i], av, acc[i][c]);
         }
@@ -86,47 +97,53 @@ __device__ __forceinline__ void tf_ds_loop_lora_a_body(const void* x, int64_t ld
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
-        for (int c = 0; c < C; ++c) {
+        for (int c = 0; c < TF_DS_LOOP_LORA_A_COLS; ++c) {
             const float v = tf_ds_loop_warp_sum(acc[i][c]);
-            if (lane == 0) red[warp][i * C + c] = v;
+            if (lane == 0) red[warp][i * TF_DS_LOOP_LORA_A_COLS + c] = v;
         }
     __syncthreads();
-    if (tid < 4 * C) {
-        const int i = tid / C;
+    if (tid < 4 * TF_DS_LOOP_LORA_A_COLS) {
+        const int i = tid / TF_DS_LOOP_LORA_A_COLS;
+        const int c = tid % TF_DS_LOOP_LORA_A_COLS;
         if (r0 + i < R) {
             float s = red[0][tid];
 #pragma unroll
             for (int w = 1; w < 8; ++w) s = __fadd_rn(s, red[w][tid]);
-            t[((int64_t)g * R + r0 + i) * C + (tid % C)] = s;
+            t[((int64_t)g * R + r0 + i) * C + (col0 + c)] = s;
         }
     }
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ds_loop_lora_a(const void* x, int64_t ldx, int32_t x_kind,
-                                                                     const float* A, int32_t K, int32_t C, float* t,
+                                                                     const void* A, int32_t K, int32_t C, float* t,
                                                                      int32_t R, int32_t G, int64_t x_gstride,
-                                                                     int64_t a_gstride) {
+                                                                     int64_t a_gstride, int32_t a_kind) {
     (void)G;
-    if (C == 32) tf_ds_loop_lora_a_body<32>(x, ldx, x_kind, A, K, t, R, x_gstride, a_gstride);
-    else tf_ds_loop_lora_a_body<16>(x, ldx, x_kind, A, K, t, R, x_gstride, a_gstride);
+    if (C == 32) tf_ds_loop_lora_a_body<32>(x, ldx, x_kind, A, a_kind, K, t, R, x_gstride, a_gstride);
+    else tf_ds_loop_lora_a_body<16>(x, ldx, x_kind, A, a_kind, K, t, R, x_gstride, a_gstride);
 }
 
-extern "C" __global__ void __launch_bounds__(256) tf_ds_loop_lora_b(const float* t, int32_t t_ld, const float* B,
+extern "C" __global__ void __launch_bounds__(256) tf_ds_loop_lora_b(const float* t, int32_t t_ld, const void* B,
                                                                      int32_t N, float scale, void* out, int64_t ldo,
                                                                      int32_t out_kind, int32_t R, int32_t G,
                                                                      int64_t t_gstride, int64_t b_gstride,
-                                                                     int64_t o_gstride) {
+                                                                     int64_t o_gstride, int32_t b_kind) {
     (void)R;
     (void)G;
     const int32_t n = blockIdx.x * 256 + threadIdx.x;
     if (n >= N) return;
     const int32_t r = blockIdx.y, g = blockIdx.z;
     const float* tr = t + (int64_t)g * t_gstride + (int64_t)r * t_ld;
-    const float* b = B + (int64_t)g * b_gstride + n;
+    const tf_ds_loop_bf16* br = reinterpret_cast<const tf_ds_loop_bf16*>(B) + (int64_t)g * b_gstride +
+                                (int64_t)n * TF_DS_LOOP_LORA_RANK;
+    const float* bf = reinterpret_cast<const float*>(B) + (int64_t)g * b_gstride + n;
     float z = 0.0f;
 #pragma unroll
-    for (int i = 0; i < TF_DS_LOOP_LORA_RANK; ++i) z = __fmaf_rn(tr[i], b[(int64_t)i * N], z);
-    const float v = __fmul_rn(z, scale);
+    for (int i = 0; i < TF_DS_LOOP_LORA_RANK; ++i) {
+        const float bi = b_kind == 1 ? tf_ds_loop_bf16_float(br[i]) : bf[(int64_t)i * N];
+        z = __fmaf_rn(tr[i], bi, z);
+    }
+    const float v = b_kind == 1 ? z : __fmul_rn(z, scale);
     const int64_t o = (int64_t)g * o_gstride + (int64_t)r * ldo + n;
     if (out_kind == 0) {
         tf_ds_loop_bf16* ob = reinterpret_cast<tf_ds_loop_bf16*>(out);

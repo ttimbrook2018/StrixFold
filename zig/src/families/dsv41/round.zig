@@ -21,6 +21,7 @@ const tri_norm = @import("tri_norm.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_index = @import("tri_index.zig");
 const exl3_linear = @import("exl3_linear.zig");
+const exl3_prefill = @import("exl3_prefill.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const dense = @import("dense.zig");
 const round2d = @import("round2d.zig");
@@ -786,9 +787,9 @@ pub const Round = struct {
     fn mark(rd: *Round, e: *const Engine, p: PhaseTimer.Phase) !void {
         if (rd.clk != 0 and rd.clk_marks and (rd.clk_ratio == null or rd.clk_ratio.? == rd.cur_ratio)) {
             const now = gpu.launch.count;
-            rd.launches[@intFromEnum(p)] += now -% rd.launch_mark;
+            rd.launches[@backingInt(p)] += now -% rd.launch_mark;
             rd.launch_mark = now;
-            try rd.clock(e, @intFromEnum(p));
+            try rd.clock(e, @backingInt(p));
         }
         if (rd.timer) |t| try t.mark(e.s, p);
     }
@@ -914,7 +915,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         const ldxs = [_]usize{ c.hidden, c.hidden, c.hidden, c.hidden };
         try prompt.grouped(e, ch, R, ls[0..n], xs[0..n], ldxs[0..n], outs[0..n], lds[0..n], dts[0..n]);
     }
-    if (lora) |l| if (l.in_a != 0) try prompt.loopAttnIn(e, ch, lx, l, rd.x, c.hidden, rd.qa, lay.wq_a.n, rd.ykv, hd, R);
+    if (lora) |l| if (l.in_a != 0 or l.fused.in_a != 0) try prompt.loopAttnIn(e, ch, lx, l, rd.x, c.hidden, rd.qa, lay.wq_a.n, rd.ykv, hd, R);
     try rd.mark(e, .a_in);
     // the indexer's top-k takes every entry it scans (short contexts): its selection needs no scores
     const has_idx = ratio != 0 and lay.idx_wq_b != null;
@@ -938,7 +939,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         try rd.cjoin.?.record(side);
     }
     // q_proj with kv (rot_q): q's RMSNorm writes wq_b's (and the indexer wq_b's) rotated rows and the window KV into
-    // the ring in one launch; wq_b's epilogue applies q's RoPE
+    // the ring in one launch. The base wq_b's epilogue applies q's RoPE, but a LoRA layer must add its delta before
+    // RoPE (prefill does the same), so it leaves the epilogue's rope off and rotates q after loopWqB.
+    const lora_wq_b = if (lora) |l| (l.wq_b.a != 0 or l.fused.wq_b.a != 0) else false;
     {
         var rot: [2]tri_norm.Rot = undefined;
         var calls: [2]exl3_linear.Call = undefined;
@@ -950,13 +953,18 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
             const xh = rd.xhq + n * R * c.q_lora * 2;
             rot[n] = .{ .suh = l.suh, .h = xh };
             calls[n] = .{ .layer = l, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = xh, .y = outs[n], .ldy = @intCast(l.n), .y_dtype = .bf16, .counters = 0 };
-            if (n == 0) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
+            if (n == 0 and !lora_wq_b) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
             n += 1;
         }
         try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..n], rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
         try prompt.groupedRotated(e, ch, R, calls[0..n]);
     }
-    if (lora) |l| if (l.wq_b.a != 0) try prompt.loopWqB(e, ch, lx, l, rd.qr, lay.wq_a.n, rd.q, hl * hd, R);
+    if (lora) |l| {
+        if (l.wq_b.a != 0 or l.fused.wq_b.a != 0) {
+            try prompt.loopWqB(e, ch, lx, l, rd.qr, lay.wq_a.n, rd.q, hl * hd, R);
+            try tri_norm.ropeHeads(t, rd.q, rope.cos, rope.sin, pos, rd_dim, false, R, hl, hd);
+        }
+    }
     // the prefetch: this layer's wo_a and wo_b behind q's linears
     {
         var r: [5][2]u64 = @splat(.{ 0, 0 });
@@ -1075,18 +1083,23 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const uw = lay.groups * lay.wo_a[0].n;
     var col: usize = 0;
     var off: usize = 0;
-    // a dense wo_b (weights.Linear.dense) reads u as it is: wo_a's epilogue rotates no rows for it
+    // a dense wo_b (weights.Linear.dense) reads u as it is: wo_a's epilogue rotates no rows for it. An EXL3 wo_b
+    // reads pre-rotated rows from rd.xb: wo_a's epilogue rotates only the base's output there, so a wo_a LoRA layer
+    // skips that fold and rotates the completed u rows (base + delta) into xb after loopWoA, as prefill's wo_b does.
     const dense_wo_b = lay.wo_b.dense != 0;
+    const lora_wo_a = if (lora) |l| (l.wo_a_a != 0 or l.fused.wo_a_a != 0) else false;
+    const split_wo_b = lora_wo_a and !dense_wo_b and two2d(e) == null;
     if ((dense_wo_b or lay.wo_b_edit != null) and two2d(e) != null) return error.NotPortedYet;
     for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-        const rot: ?exl3_linear.RotOut = if (two2d(e)) |tw| round2d.woRot(tw, lay, col) else if (dense_wo_b) null else .{ .suh = lay.wo_b.suh, .xh = rd.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) };
+        const rot: ?exl3_linear.RotOut = if (two2d(e)) |tw| round2d.woRot(tw, lay, col) else if (dense_wo_b or split_wo_b) null else .{ .suh = lay.wo_b.suh, .xh = rd.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) };
         calls[gi] = .{ .layer = wo, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xhwo + off * 2, .y = rd.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = 0, .rot = rot };
         col += wo.n;
         off += R * wo.k;
     }
     try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
-    if (lora) |l| if (l.wo_a_a != 0) try prompt.loopWoA(e, ch, lx, l, rd.o, hl * hd, gk, rd.u, uw, lay.wo_a[0].n, lay.groups, R);
+    if (lora) |l| if (l.wo_a_a != 0 or l.fused.wo_a_a != 0) try prompt.loopWoA(e, ch, lx, l, rd.o, hl * hd, gk, rd.u, uw, lay.wo_a[0].n, lay.groups, R);
     try rd.mark(e, .a_woa);
+    if (split_wo_b) try exl3_prefill.rotIn(e.pf, e.s, rd.u, .bf16, uw, lay.wo_b.suh, rd.xb, R, lay.wo_b.k);
     if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
     try rd.mark(e, .a_x);
     if (dense_wo_b) {
@@ -1097,7 +1110,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
-    if (lora) |l| if (l.wo_b.a != 0) try prompt.loopWoB(e, ch, lx, l, rd.u, uw, rd.attnOut(e), c.hidden, R);
+    if (lora) |l| if (l.wo_b.a != 0 or l.fused.wo_b.a != 0) try prompt.loopWoB(e, ch, lx, l, rd.u, uw, rd.attnOut(e), c.hidden, R);
     // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert (all three projections fit)
     const sg = if (lay.shared) |sf| linearBytes(sf.w1) else lay.experts.shared_gate;
     const su = if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
@@ -1406,9 +1419,9 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         if (graphs != null and !eager) {
             // a round that needs the full logits and one that takes the halves' argmax gather different bytes: their
             // stretches are different graphs (the key), never one replayed for the other
-            const head: u8 = if (probe != null or two2d(e) != null) 0 else @intFromEnum(rd.head);
+            const head: u8 = if (probe != null or two2d(e) != null) 0 else @backingInt(rd.head);
             // a candidate round's kernel launch carries `want`, so its captures are keyed by it too
-            const want: u8 = if (head == @intFromEnum(HeadMode.candidates) or head == @intFromEnum(HeadMode.check_candidates)) rd.want else 0;
+            const want: u8 = if (head == @backingInt(HeadMode.candidates) or head == @backingInt(HeadMode.check_candidates)) rd.want else 0;
             // the loop schedule (depth 2) changes only a stretch that schedules the recurrent core (the turn, pass 1,
             // coda LoRA, LoopCD): prelude-only stretches (no core) share the stock round's graphs (key bit 7)
             const stretch_loops = if (loop) |lp| (li <= lp.core[0] and lp.core[1] <= end) else false;
@@ -1450,8 +1463,9 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var ntap = cy.ntap;
     var pending: ?u64 = null;
     var pending_fold: ?coll.Coll.Pending = null;
-    // the folded collects are not for the loop schedule (per-pass rings and the turn's posts: eager gathers there)
-    const can_fold = probe == null and rd.timer == null and two2d(e) == null and e.ring == null and loop == null and e.comm.canFold();
+    // the folded collects: the loop schedule's turn and coda flush a pending fold before their posts, so stretched
+    // visits can keep them (per-pass rings do not conflict with gatherEndHcPost)
+    const can_fold = probe == null and rd.timer == null and two2d(e) == null and e.ring == null and e.comm.canFold();
     // the visits: layers li .. end, or with the loop adapter (depth 2) its schedule over them (the core twice)
     var vit: ?loop_resident.VisitIter = if (loop) |lp| lp.visits(li, end) else null;
     var plain_l = li;
@@ -1483,7 +1497,13 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             const lp = loop orelse return error.NoLoop;
             if (R > lp.anchor_rows) return error.LoopAnchorRows;
             try rd.joinSide(e);
-            if (pending) |gp| {
+            if (pending_fold) |pf| {
+                if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
+                    try e.comm.gatherEnd(pf, e.s);
+                    try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+                }
+                pending_fold = null;
+            } else if (pending) |gp| {
                 try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
                 pending = null;
             }
@@ -1520,7 +1540,13 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
                 // Depth 2's LoopCD reference is pass 0's core output, saved at the pass-1 turn. Materialize pass 1's
                 // post-core streams, contrast them before coda layer 36, then let the coda mix the LoopCD result.
                 try rd.joinSide(e);
-                if (pending) |gp| {
+                if (pending_fold) |pf| {
+                    if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
+                        try e.comm.gatherEnd(pf, e.s);
+                        try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+                    }
+                    pending_fold = null;
+                } else if (pending) |gp| {
                     try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
                     pending = null;
                 }
@@ -1951,7 +1977,7 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
             push('E', 0, 0);
         }
         fn abort(_: *anyopaque, r: coll.Reason) void {
-            push('A', @intFromEnum(r), 0);
+            push('A', @backingInt(r), 0);
         }
         fn close(_: *anyopaque) void {}
         fn expect(want: []const Ev) !void {
@@ -2012,6 +2038,6 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     F.fail = true;
     defer F.fail = false;
     try std.testing.expectError(error.CollectiveFailed, rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 9)));
-    try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @intFromEnum(coll.Reason.device_fault) } });
+    try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @backingInt(coll.Reason.device_fault) } });
     try std.testing.expect(rd.pf_pending == null);
 }

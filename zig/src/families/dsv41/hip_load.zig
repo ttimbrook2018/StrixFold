@@ -379,11 +379,15 @@ pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
     for (kit.entries, 0..) |*e, i| {
         if (std.mem.eql(u8, e.k.id, "exl3.unpack")) {
             k.unpack[try specValue(e, "k2", 16)][try specValue(e, "cb", 2)] = try bindAt(kit, i, "exl3.unpack", params.Exl3Unpack);
-        } else if (std.mem.eql(u8, e.k.id, "exl3.gemm")) {
+        } else if (std.mem.eql(u8, e.k.id, "exl3.gemm") or std.mem.eql(u8, e.k.id, "exl3.shared_gemm")) {
             if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
             const bm = try specValue(e, "bm", 256);
             if (bm != 128 and bm != 256) return error.KitManifest;
-            k.gemm[try specValue(e, "k2", 16)][if (bm == 256) 1 else 0] = try bindAt(kit, i, "exl3.gemm", params.Exl3Gemm);
+            const slot: usize = if (bm == 256) 1 else 0;
+            const k2 = try specValue(e, "k2", 16);
+            if (std.mem.eql(u8, e.k.id, "exl3.shared_gemm")) {
+                k.shared_gemm[k2][slot] = try bindAt(kit, i, "exl3.shared_gemm", params.Exl3Gemm);
+            } else k.gemm[k2][slot] = try bindAt(kit, i, "exl3.gemm", params.Exl3Gemm);
         }
     }
     return k;

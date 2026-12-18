@@ -1089,6 +1089,10 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
         int64_t o_stride, int32_t m, int32_t k, int32_t n, int32_t out_f32) {                                          \
         gemm_body<K2_, BM_, BK_>(xh, words, stride_k, stride_nb, svh, out, out_f32, o_stride, m, k, n);                \
     }
+TF_DS_EXL3_GEMM(4, 128, 2)
+TF_DS_EXL3_GEMM(4, 256, 2)
+TF_DS_EXL3_GEMM(6, 128, 2)
+TF_DS_EXL3_GEMM(6, 256, 2)
 TF_DS_EXL3_GEMM(8, 128, 2)
 TF_DS_EXL3_GEMM(8, 256, 2)
 TF_DS_EXL3_GEMM(10, 128, 2)

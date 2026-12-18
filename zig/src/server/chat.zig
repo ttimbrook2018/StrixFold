@@ -242,6 +242,13 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     }
     // the recurrent-depth loop policy (TF_DS_LOOP_MODE): resolved per request from its thinking/effort
     request.loop_policy = resolveLoopPolicy(thinking, effort);
+    if (request.loop_policy == 2 and srv.think_close.len > 0) {
+        // think_only loops only while the think block is open: open and close-marker it even when the config has
+        // no thinking budget and loop guard is off (otherwise think_open starts false and T=2 silently becomes T=1)
+        request.think_close = srv.think_close;
+        request.think_end = srv.think_close_end;
+        request.think_open = true;
+    }
     // rendered and checked: what the request holds now is charged to the queue cap, which may refuse it (429)
     try queue_cap.charge(cx);
     return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .effort = effort, .sampled = sampling != null, .drafts = drafts, .stops = stops_opt, .preparing = preparing };

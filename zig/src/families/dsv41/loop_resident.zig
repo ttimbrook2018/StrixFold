@@ -161,6 +161,9 @@ const RegionAt = struct {
     e_stat: u64 = 0,
     sh_tmp_g: u64 = 0,
     sh_tmp_u: u64 = 0,
+    sh_cnt_g: u64 = 0,
+    sh_cnt_u: u64 = 0,
+    sh_cnt_d: u64 = 0,
     scratch_from: usize = 0,
 };
 
@@ -188,6 +191,10 @@ fn regionLayout(c: *Carve, mode: Mode, d: Dims, world: usize, core_len: usize, s
     out.e_stat = c.take(rows_ * d.hc * 4 * 4);
     out.sh_tmp_g = c.take(rows_ * il * 4);
     out.sh_tmp_u = c.take(rows_ * il * 4);
+    // the shared expert's split-K counters: two grouped slots (as prompt.Chunk.init's counter table), int32 [8 N/128]
+    out.sh_cnt_g = c.take(2 * 8 * (il / 128) * 4);
+    out.sh_cnt_u = c.take(2 * 8 * (il / 128) * 4);
+    out.sh_cnt_d = c.take(2 * 8 * (d.dim / 128) * 4);
     return out;
 }
 
@@ -206,6 +213,8 @@ pub fn plan(mode: Mode, d: Dims, world: usize, core: [2]u32, coda: [2]u32, strea
     const core_len = core[1] - core[0];
     const lora_layers = core_len + (coda[1] - coda[0]);
     if (mode == .r5a) {
+        // fused: both operand sets are uploaded. Prompt chunks use the transposed bf16 hipBLAS GEMMs; decode keeps
+        // the fp32 operands/kernels because the adapter files are F32 (bf16-rounded decode lost Agentic19 quality).
         p.weights = lora_layers * p.layer + p.entry + (if (fused) lora_layers * p.bf16 else 0);
         p.shared = shared_bytes;
     }
@@ -271,6 +280,9 @@ pub const Loop = struct {
     e_stat: u64 = 0,
     sh_tmp_g: u64 = 0,
     sh_tmp_u: u64 = 0,
+    sh_cnt_g: u64 = 0,
+    sh_cnt_u: u64 = 0,
+    sh_cnt_d: u64 = 0,
     fused: bool = false,
     anchor_rows: usize = 0,
     plan: Plan = .{},
@@ -438,7 +450,7 @@ fn layerLayoutBf16(c: *Carve, d: Dims, world: usize) LayerAtBf16 {
     };
 }
 
-fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: LayerAt, fat: ?LayerAtBf16, sc: *Carve, li: usize, sh: Shape, lay: ?*const weights.Layer, d: Dims) !Layer {
+fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: ?LayerAt, fat: ?LayerAtBf16, sc: *Carve, li: usize, sh: Shape, lay: ?*const weights.Layer, d: Dims) !Layer {
     var s: [sites.len]Slice = undefined;
     var n: usize = 0;
     defer for (s[0..n]) |*x| x.free(gpa);
@@ -454,27 +466,30 @@ fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: L
     const r = d.lora_rank;
     const packed_a = try gpa.alloc(f32, d.dim * 2 * r);
     defer gpa.free(packed_a);
-    // the fp32 operands (the reference arithmetic; decode windows and the LORA_FP32=1 gate)
-    packPair(S.of(&s, .wq_a).a, S.of(&s, .wkv).a, packed_a, d.dim, r);
-    try putF32(dev.d, at.in_a, packed_a);
-    packPair(S.of(&s, .w1).a, S.of(&s, .w3).a, packed_a, d.dim, r);
-    try putF32(dev.d, at.sh_a, packed_a);
-    try putF32(dev.d, at.wq_a_b, S.of(&s, .wq_a).b);
-    try putF32(dev.d, at.wkv_b, S.of(&s, .wkv).b);
-    try putF32(dev.d, at.wq_b_a, S.of(&s, .wq_b).a);
-    try putF32(dev.d, at.wq_b_b, S.of(&s, .wq_b).b);
-    try putF32(dev.d, at.wo_a_a, S.of(&s, .wo_a).a);
-    try putF32(dev.d, at.wo_a_b, S.of(&s, .wo_a).b);
-    try putF32(dev.d, at.wo_b_a, S.of(&s, .wo_b).a);
-    try putF32(dev.d, at.wo_b_b, S.of(&s, .wo_b).b);
-    try putF32(dev.d, at.w1_b, S.of(&s, .w1).b);
-    try putF32(dev.d, at.w3_b, S.of(&s, .w3).b);
-    try putF32(dev.d, at.w2_a, S.of(&s, .w2).a);
-    try putF32(dev.d, at.w2_b, S.of(&s, .w2).b);
+    if (at) |a| {
+        // the fp32 operands (LORA_FP32=1: the reference arithmetic)
+        packPair(S.of(&s, .wq_a).a, S.of(&s, .wkv).a, packed_a, d.dim, r);
+        try putF32(dev.d, a.in_a, packed_a);
+        packPair(S.of(&s, .w1).a, S.of(&s, .w3).a, packed_a, d.dim, r);
+        try putF32(dev.d, a.sh_a, packed_a);
+        try putF32(dev.d, a.wq_a_b, S.of(&s, .wq_a).b);
+        try putF32(dev.d, a.wkv_b, S.of(&s, .wkv).b);
+        try putF32(dev.d, a.wq_b_a, S.of(&s, .wq_b).a);
+        try putF32(dev.d, a.wq_b_b, S.of(&s, .wq_b).b);
+        try putF32(dev.d, a.wo_a_a, S.of(&s, .wo_a).a);
+        try putF32(dev.d, a.wo_a_b, S.of(&s, .wo_a).b);
+        try putF32(dev.d, a.wo_b_a, S.of(&s, .wo_b).a);
+        try putF32(dev.d, a.wo_b_b, S.of(&s, .wo_b).b);
+        try putF32(dev.d, a.w1_b, S.of(&s, .w1).b);
+        try putF32(dev.d, a.w3_b, S.of(&s, .w3).b);
+        try putF32(dev.d, a.w2_a, S.of(&s, .w2).a);
+        try putF32(dev.d, a.w2_b, S.of(&s, .w2).b);
+    }
     var fused: loop_lora.Fused = .{};
     if (fat) |fb| {
-        // the fused BF16 operands (prompt chunks): the GEMM's w is the transposed operand -- A^T [n_cols, k] bf16
-        // (unscaled) and the pre-scaled B^T [n, rank] bf16 (scale folded in fp32 before RNE; 2.0 is exact).
+        // the fused BF16 operands (prompt hipBLAS GEMMs and decode's bf16_t loop kernels): the GEMM's w is the
+        // transposed operand -- A^T [n_cols, k] bf16 (unscaled) and the pre-scaled B^T [n, rank] bf16 (scale folded
+        // in fp32 before RNE; 2.0 is exact).
         const buf = try gpa.alloc(u16, @max(2 * r * d.dim, r * (d.heads / sh.world) * d.head_dim));
         defer gpa.free(buf);
         const scale = d.lora_scale;
@@ -525,17 +540,17 @@ fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: L
     const wo_b = S.of(&s, .wo_b);
     const w2 = S.of(&s, .w2);
     return .{
-        .in_a = at.in_a,
-        .wq_a_b = at.wq_a_b,
-        .wkv_b = at.wkv_b,
-        .wq_b = .{ .a = at.wq_b_a, .b = at.wq_b_b, .k = @intCast(wq_b.k), .n = @intCast(wq_b.n) },
-        .wo_a_a = at.wo_a_a,
-        .wo_a_b = at.wo_a_b,
-        .wo_b = .{ .a = at.wo_b_a, .b = at.wo_b_b, .k = @intCast(wo_b.k), .n = @intCast(wo_b.n) },
-        .sh_a = at.sh_a,
-        .w1_b = at.w1_b,
-        .w3_b = at.w3_b,
-        .w2 = .{ .a = at.w2_a, .b = at.w2_b, .k = @intCast(w2.k), .n = @intCast(w2.n) },
+        .in_a = if (at) |a| a.in_a else 0,
+        .wq_a_b = if (at) |a| a.wq_a_b else 0,
+        .wkv_b = if (at) |a| a.wkv_b else 0,
+        .wq_b = .{ .a = if (at) |a| a.wq_b_a else 0, .b = if (at) |a| a.wq_b_b else 0, .k = @intCast(wq_b.k), .n = @intCast(wq_b.n) },
+        .wo_a_a = if (at) |a| a.wo_a_a else 0,
+        .wo_a_b = if (at) |a| a.wo_a_b else 0,
+        .wo_b = .{ .a = if (at) |a| a.wo_b_a else 0, .b = if (at) |a| a.wo_b_b else 0, .k = @intCast(wo_b.k), .n = @intCast(wo_b.n) },
+        .sh_a = if (at) |a| a.sh_a else 0,
+        .w1_b = if (at) |a| a.w1_b else 0,
+        .w3_b = if (at) |a| a.w3_b else 0,
+        .w2 = .{ .a = if (at) |a| a.w2_a else 0, .b = if (at) |a| a.w2_b else 0, .k = @intCast(w2.k), .n = @intCast(w2.n) },
         .sh_gate = if (views) |v| v[0] else undefined,
         .sh_up = if (views) |v| v[1] else undefined,
         .sh_down = if (views) |v| v[2] else undefined,
@@ -595,7 +610,16 @@ pub fn upload(gpa: std.mem.Allocator, mode: Mode, host: ?*const HostAdapter, d: 
     l.e_stat = at.e_stat;
     l.sh_tmp_g = at.sh_tmp_g;
     l.sh_tmp_u = at.sh_tmp_u;
+    l.sh_cnt_g = at.sh_cnt_g;
+    l.sh_cnt_u = at.sh_cnt_u;
+    l.sh_cnt_d = at.sh_cnt_d;
     if (mode == .r5a) {
+        const il = d.inter / sh.world;
+        if (at.sh_cnt_g != 0) {
+            try gpu.fill8Async(dev.d, dev.stream.handle, at.sh_cnt_g, 0, 2 * 8 * (il / 128) * 4);
+            try gpu.fill8Async(dev.d, dev.stream.handle, at.sh_cnt_u, 0, 2 * 8 * (il / 128) * 4);
+            try gpu.fill8Async(dev.d, dev.stream.handle, at.sh_cnt_d, 0, 2 * 8 * (d.dim / 128) * 4);
+        }
         const h = host.?;
         var wc: Carve = .{ .base = wbase };
         const fused_bytes = if (sh.fused) (coda[1] - cr[0]) * p.bf16 else 0;
@@ -631,6 +655,9 @@ pub fn CtxOf(l: *const Loop) Ctx {
         .e_stat = l.e_stat,
         .sh_tmp_g = l.sh_tmp_g,
         .sh_tmp_u = l.sh_tmp_u,
+        .sh_cnt_g = l.sh_cnt_g,
+        .sh_cnt_u = l.sh_cnt_u,
+        .sh_cnt_d = l.sh_cnt_d,
         .fused = l.fused,
     };
 }
@@ -747,22 +774,22 @@ test "memory arithmetic matches the reference layout" {
     try std.testing.expectEqual(@as(usize, 12 * ring), p4.slot_rings);
     try std.testing.expectEqual(@as(usize, 83_886_080), p4.anchor_h);
     try std.testing.expectEqual(@as(usize, 32_768), p4.anchor_pre);
-    try std.testing.expectEqual(@as(usize, 524_288 + 14_155_776 + 41_943_040 + 4_325_376 + 18_874_368), p4.scratch);
+    try std.testing.expectEqual(@as(usize, 524_288 + 14_155_776 + 41_943_040 + 4_325_376 + 18_874_368 + 4_096), p4.scratch);
     try std.testing.expectEqual(@as(usize, 0), p4.pending);
-    try std.testing.expectEqual(@as(usize, 258_932_736), p4.total());
+    try std.testing.expectEqual(@as(usize, 258_936_832), p4.total());
     const p1 = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 1, ring, 2048, 0, false);
     try std.testing.expectEqual(@as(usize, 1_769_472), p1.rings);
-    try std.testing.expectEqual(@as(usize, 253_624_320), p1.total());
+    try std.testing.expectEqual(@as(usize, 253_628_416), p1.total());
     const z = plan(.zero, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, false);
     try std.testing.expectEqual(@as(usize, 0), z.weights);
     try std.testing.expectEqual(@as(usize, 84_049_920), z.pending);
     try std.testing.expectEqual(@as(usize, 175_046_656), z.total());
     try std.testing.expectEqual(@as(usize, 0), plan(.stock, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, false).total());
-    // the fused BF16 operands: 16 layers (12 core + 4 coda here) of 14 transposed bf16 tensors, half the fp32 bytes
+    // fused: fp32 layer operands + entry + 16 layers of transposed bf16 operands (decode keeps fp32 for quality)
     const pf = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, true);
     try std.testing.expectEqual(@as(usize, 2_502_656), pf.bf16);
     try std.testing.expectEqual(@as(usize, 88_113_152 + 16 * 2_502_656), pf.weights);
-    try std.testing.expectEqual(@as(usize, 258_932_736 + 16 * 2_502_656), pf.total());
+    try std.testing.expectEqual(@as(usize, 128_155_648 + 170_823_680), pf.total());
 }
 
 test "admission adds weights and the whole region once, and rejects zero slots" {
