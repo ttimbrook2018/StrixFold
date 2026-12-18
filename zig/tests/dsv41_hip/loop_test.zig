@@ -348,7 +348,7 @@ fn checkEntryFast(r: *Receipt, e: *const Env, c: Case) !void {
     defer d_gs.free();
     var d_gm = try upload(e, gm);
     defer d_gm.free();
-    const tile: usize = 256;
+    const tile: usize = dsv41.loop_resident.entry_tile_rows;
     var d_x = try gpu.DeviceBuffer.alloc(e.d, tile * 2 * d * 4);
     defer d_x.free();
     var d_mid = try gpu.DeviceBuffer.alloc(e.d, tile * rank * 4);

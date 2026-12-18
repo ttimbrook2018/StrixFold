@@ -25,7 +25,7 @@ pub const Ctx = loop_lora.Ctx;
 /// R5-A's trained core. LOOP_ZERO uses the same schedule without adapter weights.
 pub const default_core = [2]u32{ 24, 36 };
 /// Row-streams per tile of the hipBLAS entry path's normalized/delta scratch (a multiple of hc = 4).
-pub const entry_tile_rows = 256;
+pub const entry_tile_rows = 2048;
 
 pub fn dimsOf(c: *const Config) Dims {
     return .{
