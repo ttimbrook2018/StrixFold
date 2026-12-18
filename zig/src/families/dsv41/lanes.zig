@@ -2130,6 +2130,13 @@ pub const Lanes = struct {
         return false;
     }
 
+    /// Whether a kept state was saved by a looped request (null: the model has no loop resident, mode-neutral).
+    pub fn snapModeFn(ptr: *anyopaque, saved: *anyopaque) ?bool {
+        if (of(ptr).m.loop_resident == null) return null;
+        const sn: *Snap = @ptrCast(@alignCast(saved));
+        return sn.has_pass1;
+    }
+
     /// Whether a kept state still holds its rows: one a stream wrote over leaves the prompt cache.
     pub fn snapLiveFn(ptr: *anyopaque, saved: *anyopaque) bool {
         const sn: *Snap = @ptrCast(@alignCast(saved));
