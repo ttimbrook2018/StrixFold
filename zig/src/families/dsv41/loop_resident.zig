@@ -781,12 +781,12 @@ test "memory arithmetic matches the reference layout" {
     try std.testing.expectEqual(@as(usize, 12 * ring), p4.slot_rings);
     try std.testing.expectEqual(@as(usize, 83_886_080), p4.anchor_h);
     try std.testing.expectEqual(@as(usize, 32_768), p4.anchor_pre);
-    try std.testing.expectEqual(@as(usize, 524_288 + 14_155_776 + 41_943_040 + 4_325_376 + 18_874_368 + 4_096 + 10_485_760), p4.scratch);
+    try std.testing.expectEqual(@as(usize, 524_288 + 14_155_776 + 41_943_040 + 4_325_376 + 18_874_368 + 4_096 + 83_886_080), p4.scratch);
     try std.testing.expectEqual(@as(usize, 0), p4.pending);
-    try std.testing.expectEqual(@as(usize, 269_422_592), p4.total());
+    try std.testing.expectEqual(@as(usize, 342_822_912), p4.total());
     const p1 = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 1, ring, 2048, 0, false);
     try std.testing.expectEqual(@as(usize, 1_769_472), p1.rings);
-    try std.testing.expectEqual(@as(usize, 264_114_176), p1.total());
+    try std.testing.expectEqual(@as(usize, 337_514_496), p1.total());
     const z = plan(.zero, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, false);
     try std.testing.expectEqual(@as(usize, 0), z.weights);
     try std.testing.expectEqual(@as(usize, 84_049_920), z.pending);
@@ -796,7 +796,7 @@ test "memory arithmetic matches the reference layout" {
     const pf = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, true);
     try std.testing.expectEqual(@as(usize, 2_502_656), pf.bf16);
     try std.testing.expectEqual(@as(usize, 88_113_152 + 16 * 2_502_656), pf.weights);
-    try std.testing.expectEqual(@as(usize, 128_155_648 + 181_309_440), pf.total());
+    try std.testing.expectEqual(@as(usize, 382_865_408), pf.total());
 }
 
 test "admission adds weights and the whole region once, and rejects zero slots" {
