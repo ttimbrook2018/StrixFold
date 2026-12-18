@@ -377,8 +377,9 @@ fn checkEntryFast(r: *Receipt, e: *const Env, c: Case) !void {
         try bl.xTimesW(d_mid.ptr, d_b.ptr, d_x.ptr, tr, rank, d);
         try loop.entryApply(&e.k, e.s, ao, so, d_stat.ptr, d_x.ptr, d_gs.ptr, d_gm.ptr, d_out.ptr + r0 * d * 2, tr, hc, d);
         try e.s.synchronize();
-        try d_mid.download(0, std.mem.sliceAsBytes(got_mid[r0 * rank ..][0 .. tr * rank]));
-        try d_stat.download(0, std.mem.sliceAsBytes(got_stat[r0 * 4 ..][0 .. tr * 4]));
+        const end = r0 + tr;
+        try d_mid.download(0, std.mem.sliceAsBytes(got_mid[r0 * rank .. end * rank]));
+        try d_stat.download(0, std.mem.sliceAsBytes(got_stat[r0 * 4 .. end * 4]));
     }
     try e.s.synchronize();
     try d_out.download(0, std.mem.sliceAsBytes(got_out));

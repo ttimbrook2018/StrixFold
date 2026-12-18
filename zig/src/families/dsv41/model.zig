@@ -1645,7 +1645,7 @@ pub const Model = struct {
         // Entry has consumed the prelude anchor. Reuse anchor_h for LoopCD's reference: after pass 0,
         // ch.h is s0 (the first recurrent state), not h0 (the prelude state). Depth 2's `first` and
         // `prev` references are both s0.
-        if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, ch.h, lp.anchor_h, hb);
+        if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
         std.mem.swap(u64, &ch.h, &ch.h_alt);
     }
 
