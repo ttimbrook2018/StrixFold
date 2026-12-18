@@ -3302,6 +3302,7 @@ test "a cut-in whose kept state is refused, or lost at its placement, is refused
     m.image_rows = 0;
     m.streams = 2;
     m.cfg.window = 128;
+    m.loop_resident = null;
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     defer ln.snaps.deinit(gpa);
     defer ln.streams.deinit(gpa);
