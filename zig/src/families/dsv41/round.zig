@@ -556,6 +556,9 @@ pub const Round = struct {
         rd.cside = null;
         rd.cfork = null;
         rd.cjoin = null;
+        rd.sside = null;
+        rd.sfork = null;
+        rd.sjoin = null;
         rd.timer = null;
         if (shared_overlap) try rd.useSharedSide(e);
         return rd;
@@ -1111,10 +1114,11 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     if (lora) |l| if (l.wo_b.a != 0 or l.fused.wo_b.a != 0) try prompt.loopWoB(e, ch, lx, l, rd.u, uw, rd.attnOut(e), c.hidden, R);
-    // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert (all three projections fit)
-    const sg = if (lay.shared) |sf| linearBytes(sf.w1) else lay.experts.shared_gate;
-    const su = if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
-    const sd = if (lay.shared) |sf| linearBytes(sf.w2) else lay.experts.shared_down;
+    // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert (all three projections fit).
+    // A LoRA visit reads the loop's dedicated striped shared views (l.sh_gate/up/down), not lay.experts.shared_*.
+    const sg = if (lora) |l| linearBytes(l.sh_gate) else if (lay.shared) |sf| linearBytes(sf.w1) else lay.experts.shared_gate;
+    const su = if (lora) |l| linearBytes(l.sh_up) else if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
+    const sd = if (lora) |l| linearBytes(l.sh_down) else if (lay.shared) |sf| linearBytes(sf.w2) else lay.experts.shared_down;
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sg, su, sd }, prefetch_budget, true);
 }
 
@@ -1170,12 +1174,28 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lo: ?*const lo
     try rd.mark(e, .m_rt);
     if (lo) |l| {
         // the shared expert with its LoRA into the loop's sh_out; the routed combine adds it and skips the unrouted
-        // shared slot (store_y false)
+        // shared slot (store_y false). With SHARED_OVERLAP=1 (rd.sside) and decode rows (< fused_min_rows, so no
+        // hipBLAS handle is touched on the side stream), run loopSharedTotal beside the routed experts and add after.
         if (two2d(e) != null) return error.LoopNeedsTp2;
         const lp = loop orelse return error.NoLoop;
         const lx = loop_resident.CtxOf(lp);
-        _ = try prompt.loopSharedTotal(e, ch, rd.x, R, l, &lx);
-        try exl3_experts.decodeOpts(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, lp.sh_out, false);
+        const side = shared_overlap and rd.sside != null and R < loop_lora.fused_min_rows;
+        if (side) {
+            try rd.sfork.?.record(e.s);
+            try rd.sside.?.wait(rd.sfork.?);
+            var se = e.*;
+            se.s = rd.sside.?;
+            se.t.stream = rd.sside.?;
+            se.t.pdl = false;
+            _ = try prompt.loopSharedTotal(&se, ch, rd.x, R, l, &lx);
+            try rd.sjoin.?.record(rd.sside.?);
+            try exl3_experts.decodeOpts(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, 0, false);
+            try e.s.wait(rd.sjoin.?);
+            try e.ops.addF32(e.s, rd.moeOut(e), lp.sh_out, rd.moeOut(e), R * c.hidden);
+        } else {
+            _ = try prompt.loopSharedTotal(e, ch, rd.x, R, l, &lx);
+            try exl3_experts.decodeOpts(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, lp.sh_out, false);
+        }
     } else if (lay.shared) |sh| {
         // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
         if (two2d(e) != null) return error.NotPortedYet;

@@ -72,6 +72,8 @@ pub const Ctx = struct {
     /// prompt chunks, the loop kernels' bf16_t mode on decode windows); false: fp32 operands and kernels (the
     /// reference arithmetic, TF_DS_LORA_FP32=1).
     fused: bool = false,
+    /// true: decode windows read the bf16_t operands (TF_DS_LORA_DECODE_BF16=1); default false (fp32_t decode).
+    decode_bf16: bool = false,
 };
 
 /// TF_DS_LORA_FP32: "1"/"true" keeps the fp32 loop kernels; default: the fused BF16 Tensor-Core path.

@@ -697,6 +697,7 @@ pub const Model = struct {
                 .cd_omega = m.loop.cd_omega,
                 .cd_ref = m.loop.cd_ref,
                 .fused = loop_lora.fusedFromEnv(),
+                .decode_bf16 = loop_lora.decodeBf16FromEnv(),
             };
             const dev = loop_resident.Device{ .d = d, .stream = m.stream, .arena = &m.arena, .k = m.loop_k orelse return error.LoopNotImplemented, .layers = m.w.layers };
             m.loop_resident = try loop_resident.upload(gpa, loop_mode, if (m.loop_host) |*h| h else null, loop_dims, dev, sh);
@@ -1208,32 +1209,30 @@ pub const Model = struct {
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool, loop_on: bool) !bool {
         if (n == 0 or n > m.prefill_chunk or seq.len != start + n) return error.BadChunk;
-        if (m.loop_resident != null and loop_on) {
-            // The loop path keeps stock's split geometry (two halves of at most prefill_chunk / 2), running each half
-            // through the visit schedule in turn. The first half is encoder-only (its rows precede the replay cut);
-            // the second carries the core and the head.
-            if (m.split_min > 0) {
-                const s = splitAt(n, replay -| start, m.ch.cap, m.ch.cap) orelse 0;
-                if (s >= m.split_min or n > m.ch.cap) {
-                    if (s == 0) return error.ChunkTooLong;
-                    _ = try m.fillLoopWhole(seq[0 .. start + s], start, s, replay);
-                    return m.fillLoopWhole(seq, start + s, n - s, replay);
-                }
-            }
-            return m.fillLoopWhole(seq, start, n, replay);
-        }
+        const do_loop = m.loop_resident != null and loop_on;
+        // Encoder-only chunks (all rows precede the replay cut) exit at c.layers / 2 before core[0] = 24, so they
+        // execute zero looped layers and take stock's zipped fillSplit / fillWhole path directly. Even chunks crossing
+        // the replay cut run identical zipped prelude layers 0..cut before switching hs[1] to the loop visit schedule.
+        const core_after_cut = if (m.loop_resident) |lp| lp.core[0] >= m.eng.c.layers / 2 else true;
+        const reaches_loop = do_loop and (replay < start + n or !core_after_cut);
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
                 if (s == 0) return error.ChunkTooLong;
-                if (m.ptimer == null and m.split_zip) return m.fillSplit(seq, start, n, s, replay, pre_read);
+                if (m.ptimer == null and m.split_zip and (!reaches_loop or core_after_cut)) {
+                    return m.fillSplit(seq, start, n, s, replay, pre_read, reaches_loop);
+                }
                 // a profile times the halves one after the other, each with fillChunk's phases (and without the zip
                 // they run so, for comparing its results)
+                if (reaches_loop) {
+                    _ = try m.fillLoopWhole(seq[0 .. start + s], start, s, replay);
+                    return m.fillLoopWhole(seq, start + s, n - s, replay);
+                }
                 _ = try m.fillWhole(seq[0 .. start + s], start, s, replay);
                 return m.fillWhole(seq, start + s, n - s, replay);
             }
         }
-        return m.fillWhole(seq, start, n, replay);
+        return if (reaches_loop) m.fillLoopWhole(seq, start, n, replay) else m.fillWhole(seq, start, n, replay);
     }
 
     /// Where fillSplit cuts a chunk of n rows whose first `enc` rows are before the replay cut: near n / 2, the first
@@ -1799,7 +1798,7 @@ pub const Model = struct {
     /// (coll.Coll.gatherBegin / gatherEnd), so each gather moves while the GPU runs the other half's next step; the
     /// steps of a layer run A then B, which keeps the caches' and rings' order. At the replay cut the first half stops
     /// and the second runs on alone as fillWhole does. The rows are fillWhole's (as two chunks of s and n - s rows).
-    fn fillSplit(m: *Model, seq: []const i32, start: usize, n: usize, s: usize, replay: usize, pre_read: bool) !bool {
+    fn fillSplit(m: *Model, seq: []const i32, start: usize, n: usize, s: usize, replay: usize, pre_read: bool, loop_on: bool) !bool {
         const e = &m.eng;
         const c = e.c;
         const hs = [2]*prompt.Chunk{ &m.ch, &m.ch2.? };
@@ -1951,15 +1950,45 @@ pub const Model = struct {
         if (a_past) return error.SplitPastReplay;
         const ch = hs[1];
         if (!try prompt.replayCut(e, ch, if (prompt.batchChunk(ch)) &m.caches else &m.view, &sh[1], cut, replay, m.host_pos[s..n])) return false;
-        for (cut..c.layers) |li| {
-            try prompt.attnMixes(e, ch, li);
-            if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
-            try prompt.attention(e, ch, if (prompt.batchChunk(ch)) &m.caches else &m.view, &sh[1], li, if (prompt.batchChunk(ch)) m.rings[li] else m.ring_view[li], replay, li == cut);
-            try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
-            try prompt.ffnMixes(e, ch, li);
-            try prompt.moe(e, ch, li);
-            try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
-            prompt.endLayer(ch);
+        if (loop_on) {
+            const lp = &m.loop_resident.?;
+            const lx = loop_resident.CtxOf(lp);
+            var anchor: LoopAnchor = .{};
+            const cd_on = lp.cdActive();
+            var it = lp.visits(cut, c.layers);
+            while (it.next()) |v| {
+                const li: usize = v.layer;
+                if (v.turn) try m.loopTurn(lp, ch, &sh[1], &anchor, v.pass);
+                if (cd_on and v.pass == 0 and li == lp.coda[0]) {
+                    if (ch.pending) {
+                        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
+                        ch.pending = false;
+                    }
+                    prompt.tr(e, "cd_start");
+                    try loop_ops.loopCd(&lp.k, e.s, ch.h, lp.anchor_h, ch.h, lp.cd_omega, ch.n * c.hc, c.hidden);
+                    prompt.tr(e, "cd_done");
+                }
+                try prompt.attnMixes(e, ch, li);
+                if (taps and v.pass == 0) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+                const ring = if (v.pass == 0) m.ring_view[li] else (lp.passRing(li) orelse return error.LoopNoPassRing) + m.fill_slot * e.ringBytes();
+                try prompt.attentionLo(e, ch, &m.view, &sh[1], li, ring, replay, li == cut, v.lora, &lx);
+                if (ch.attn_world != 1) try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+                try prompt.ffnMixesWorld(e, ch, li, ch.attn_world);
+                try prompt.moeLora(e, ch, li, v.lora, &lx);
+                try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+                prompt.endLayer(ch);
+            }
+        } else {
+            for (cut..c.layers) |li| {
+                try prompt.attnMixes(e, ch, li);
+                if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
+                try prompt.attention(e, ch, if (prompt.batchChunk(ch)) &m.caches else &m.view, &sh[1], li, if (prompt.batchChunk(ch)) m.rings[li] else m.ring_view[li], replay, li == cut);
+                try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+                try prompt.ffnMixes(e, ch, li);
+                try prompt.moe(e, ch, li);
+                try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+                prompt.endLayer(ch);
+            }
         }
         try m.dumpWindow(ch, seq);
         try prompt.head(e, ch);

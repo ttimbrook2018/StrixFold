@@ -89,7 +89,7 @@ __device__ __forceinline__ void tf_ds_loop_lora_a_body(const void* x, int64_t ld
         for (int c = 0; c < TF_DS_LOOP_LORA_A_COLS; ++c) {
             const int32_t col = col0 + c;
             const float av = a_kind == 1 ? tf_ds_loop_bf16_float(at[(int64_t)col * K + k])
-                                         : af[(int64_t)k * C + col];
+                                         : (a_kind == 2 ? af[(int64_t)col * K + k] : af[(int64_t)k * C + col]);
 #pragma unroll
             for (int i = 0; i < 4; ++i) acc[i][c] = __fmaf_rn(xv[i], av, acc[i][c]);
         }
@@ -123,38 +123,56 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_loop_lora_a(const void* 
     else tf_ds_loop_lora_a_body<16>(x, ldx, x_kind, A, a_kind, K, t, R, x_gstride, a_gstride);
 }
 
+#define TF_DS_LOOP_LORA_B_ROWS 8
+
 extern "C" __global__ void __launch_bounds__(256) tf_ds_loop_lora_b(const float* t, int32_t t_ld, const void* B,
                                                                      int32_t N, float scale, void* out, int64_t ldo,
                                                                      int32_t out_kind, int32_t R, int32_t G,
                                                                      int64_t t_gstride, int64_t b_gstride,
                                                                      int64_t o_gstride, int32_t b_kind) {
-    (void)R;
     (void)G;
+    __shared__ float ts[TF_DS_LOOP_LORA_B_ROWS][TF_DS_LOOP_LORA_RANK];
+    const int32_t r0 = blockIdx.y * TF_DS_LOOP_LORA_B_ROWS;
+    const int32_t g = blockIdx.z;
+    const int32_t rm = (R - r0 < TF_DS_LOOP_LORA_B_ROWS) ? (R - r0) : TF_DS_LOOP_LORA_B_ROWS;
+    if (threadIdx.x < rm * TF_DS_LOOP_LORA_RANK) {
+        const int32_t j = threadIdx.x / TF_DS_LOOP_LORA_RANK;
+        const int32_t i = threadIdx.x % TF_DS_LOOP_LORA_RANK;
+        ts[j][i] = t[(int64_t)g * t_gstride + (int64_t)(r0 + j) * t_ld + i];
+    }
+    __syncthreads();
     const int32_t n = blockIdx.x * 256 + threadIdx.x;
     if (n >= N) return;
-    const int32_t r = blockIdx.y, g = blockIdx.z;
-    const float* tr = t + (int64_t)g * t_gstride + (int64_t)r * t_ld;
     const tf_ds_loop_bf16* br = reinterpret_cast<const tf_ds_loop_bf16*>(B) + (int64_t)g * b_gstride +
                                 (int64_t)n * TF_DS_LOOP_LORA_RANK;
     const float* bf = reinterpret_cast<const float*>(B) + (int64_t)g * b_gstride + n;
-    float z = 0.0f;
+    float z[TF_DS_LOOP_LORA_B_ROWS];
+#pragma unroll
+    for (int j = 0; j < TF_DS_LOOP_LORA_B_ROWS; ++j) z[j] = 0.0f;
 #pragma unroll
     for (int i = 0; i < TF_DS_LOOP_LORA_RANK; ++i) {
         const float bi = b_kind == 1 ? tf_ds_loop_bf16_float(br[i]) : bf[(int64_t)i * N];
-        z = __fmaf_rn(tr[i], bi, z);
+#pragma unroll
+        for (int j = 0; j < TF_DS_LOOP_LORA_B_ROWS; ++j) {
+            if (j < rm) z[j] = __fmaf_rn(ts[j][i], bi, z[j]);
+        }
     }
-    const float v = b_kind == 1 ? z : __fmul_rn(z, scale);
-    const int64_t o = (int64_t)g * o_gstride + (int64_t)r * ldo + n;
-    if (out_kind == 0) {
-        tf_ds_loop_bf16* ob = reinterpret_cast<tf_ds_loop_bf16*>(out);
-        const float d = tf_ds_loop_bf16_float(tf_ds_loop_bf16_round(v));
-        ob[o] = tf_ds_loop_bf16_round(__fadd_rn(tf_ds_loop_bf16_float(ob[o]), d));
-    } else if (out_kind == 1) {
-        float* of = reinterpret_cast<float*>(out);
-        of[o] = __fadd_rn(of[o], v);
-    } else {
-        tf_ds_loop_bf16* ob = reinterpret_cast<tf_ds_loop_bf16*>(out);
-        ob[o] = tf_ds_loop_bf16_round(v);
+#pragma unroll
+    for (int j = 0; j < TF_DS_LOOP_LORA_B_ROWS; ++j) {
+        if (j >= rm) break;
+        const float v = b_kind == 1 ? z[j] : __fmul_rn(z[j], scale);
+        const int64_t o = (int64_t)g * o_gstride + (int64_t)(r0 + j) * ldo + n;
+        if (out_kind == 0) {
+            tf_ds_loop_bf16* ob = reinterpret_cast<tf_ds_loop_bf16*>(out);
+            const float d = tf_ds_loop_bf16_float(tf_ds_loop_bf16_round(v));
+            ob[o] = tf_ds_loop_bf16_round(__fadd_rn(tf_ds_loop_bf16_float(ob[o]), d));
+        } else if (out_kind == 1) {
+            float* of = reinterpret_cast<float*>(out);
+            of[o] = __fadd_rn(of[o], v);
+        } else {
+            tf_ds_loop_bf16* ob = reinterpret_cast<tf_ds_loop_bf16*>(out);
+            ob[o] = tf_ds_loop_bf16_round(v);
+        }
     }
 }
 

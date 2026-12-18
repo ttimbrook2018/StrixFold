@@ -494,6 +494,19 @@ fn checkLora(r: *Receipt, e: *const Env, c: Case) !void {
     const full_ulps = ref.maxUlps(out_full, out_want);
     r.note("rows {d} k {d} n {d}: t rel {e:.3}, delta bad full {d}/oracle {d}, out_t bad {d}, full rel {e:.3} ({d} ulp)", .{ rows, k, n, t_rel, full_delta_bad, oracle_delta_bad, out_t_bad, full_rel, full_ulps });
     try r.expect(t_rel <= 6e-6, "lora_a exceeds tolerance", .{});
+    // Coalesced transposed fp32 A (f32_t) must match f32 A bit-for-bit.
+    const a_t = try e.gpa.alloc(f32, k * rank);
+    defer e.gpa.free(a_t);
+    for (0..k) |i| for (0..rank) |j| {
+        a_t[j * k + i] = a[i * rank + j];
+    };
+    var d_at = try upload(e, a_t);
+    defer d_at.free();
+    const t_f32t = try e.gpa.alloc(f32, rows * rank);
+    defer e.gpa.free(t_f32t);
+    try loop.loraA(&e.k, e.s, .{ .x = d_x.ptr, .ldx = k, .x_kind = .bf16, .a = d_at.ptr, .a_kind = .f32_t, .k = k, .c = rank, .t = d_t.ptr, .rows = rows });
+    try download(e, d_t, t_f32t);
+    try r.expect(std.mem.eql(u8, std.mem.sliceAsBytes(t), std.mem.sliceAsBytes(t_f32t)), "lora_a f32_t differs from f32", .{});
     try r.expect(full_delta_bad == 0 and oracle_delta_bad == 0, "lora_b local delta differs from the oracle", .{});
     try r.expect(std.mem.eql(u16, out_full, out_full_expect), "lora_b full output is not base + its narrowed delta", .{});
     try r.expect(std.mem.eql(u16, out_t, out_t_expect), "lora_b oracle-t output is not base + its narrowed delta", .{});

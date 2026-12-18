@@ -249,6 +249,7 @@ pub const Shape = struct {
     cd_omega: f32 = 0,
     cd_ref: loop_adapter.CdRef = .prev,
     fused: bool = true, // the fused BF16 LoRA (loop_lora.fusedFromEnv): bf16 A^T/B^T copies through hipBLAS
+    decode_bf16: bool = false, // TF_DS_LORA_DECODE_BF16=1: opt-in bf16_t decode kernels (default fp32_t)
 };
 
 pub const Device = struct {
@@ -290,6 +291,7 @@ pub const Loop = struct {
     sh_cnt_d: u64 = 0,
     e_x: u64 = 0,
     fused: bool = false,
+    decode_bf16: bool = false,
     anchor_rows: usize = 0,
     plan: Plan = .{},
     k: loop_ops.Kernels,
@@ -327,6 +329,21 @@ fn putF32(d: *const gpu.Driver, dst: u64, values: []const f32) !void {
 }
 
 /// [A1 | A2] [k, 2r] from two A [k, r] matrices, the packed lora_a layout of in_a and sh_a.
+/// A [k, r] f32 row-major -> coalesced f32 A^T [r, k] (out[j * k + i] = a[i * r + j], loop.lora_a a_kind = f32_t).
+fn transposeF32(a: []const f32, k: usize, r: usize, out: []f32) void {
+    for (0..k) |i| {
+        for (0..r) |j| {
+            out[j * k + i] = a[i * r + j];
+        }
+    }
+}
+
+/// A [k, r] f32 -> coalesced f32 A^T [r, k] uploaded to device.
+fn putAF32T(d: *const gpu.Driver, dst: u64, a: []const f32, k: usize, r: usize, buf: []f32) !void {
+    transposeF32(a, k, r, buf[0 .. r * k]);
+    try putF32(d, dst, buf[0 .. r * k]);
+}
+
 /// A [k, r] f32 row-major -> the GEMM's bf16 w [r, k] (transposed: out[j * k + i] = bf16(a[i * r + j])).
 fn transposeBf16(a: []const f32, k: usize, r: usize, out: []u16) void {
     for (0..k) |i| {
@@ -473,23 +490,34 @@ fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: ?
     const packed_a = try gpa.alloc(f32, d.dim * 2 * r);
     defer gpa.free(packed_a);
     if (at) |a| {
-        // the fp32 operands (LORA_FP32=1: the reference arithmetic)
+        // the fp32 operands (decode and LORA_FP32=1): A stored transposed as [C, K] (f32_t) for coalesced 256-thread
+        // loads in loop.lora_a with exact bit-for-bit fp32 arithmetic; B stays [R, N] (coalesced across N).
+        const tbuf = try gpa.alloc(f32, @max(2 * r * d.dim, r * @max(d.groupIn(), d.inter / sh.world)));
+        defer gpa.free(tbuf);
         packPair(S.of(&s, .wq_a).a, S.of(&s, .wkv).a, packed_a, d.dim, r);
-        try putF32(dev.d, a.in_a, packed_a);
+        transposeF32(packed_a, d.dim, 2 * r, tbuf[0 .. 2 * r * d.dim]);
+        try putF32(dev.d, a.in_a, tbuf[0 .. 2 * r * d.dim]);
         packPair(S.of(&s, .w1).a, S.of(&s, .w3).a, packed_a, d.dim, r);
-        try putF32(dev.d, a.sh_a, packed_a);
+        transposeF32(packed_a, d.dim, 2 * r, tbuf[0 .. 2 * r * d.dim]);
+        try putF32(dev.d, a.sh_a, tbuf[0 .. 2 * r * d.dim]);
         try putF32(dev.d, a.wq_a_b, S.of(&s, .wq_a).b);
         try putF32(dev.d, a.wkv_b, S.of(&s, .wkv).b);
-        try putF32(dev.d, a.wq_b_a, S.of(&s, .wq_b).a);
-        try putF32(dev.d, a.wq_b_b, S.of(&s, .wq_b).b);
-        try putF32(dev.d, a.wo_a_a, S.of(&s, .wo_a).a);
-        try putF32(dev.d, a.wo_a_b, S.of(&s, .wo_a).b);
-        try putF32(dev.d, a.wo_b_a, S.of(&s, .wo_b).a);
-        try putF32(dev.d, a.wo_b_b, S.of(&s, .wo_b).b);
+        const wqb = S.of(&s, .wq_b);
+        try putAF32T(dev.d, a.wq_b_a, wqb.a, wqb.k, r, tbuf);
+        try putF32(dev.d, a.wq_b_b, wqb.b);
+        const wo = S.of(&s, .wo_a);
+        for (0..wo.groups) |g| {
+            try putAF32T(dev.d, a.wo_a_a + g * r * wo.k * 4, wo.a[g * wo.k * r ..][0 .. wo.k * r], wo.k, r, tbuf);
+        }
+        try putF32(dev.d, a.wo_a_b, wo.b);
+        const wob = S.of(&s, .wo_b);
+        try putAF32T(dev.d, a.wo_b_a, wob.a, wob.k, r, tbuf);
+        try putF32(dev.d, a.wo_b_b, wob.b);
         try putF32(dev.d, a.w1_b, S.of(&s, .w1).b);
         try putF32(dev.d, a.w3_b, S.of(&s, .w3).b);
-        try putF32(dev.d, a.w2_a, S.of(&s, .w2).a);
-        try putF32(dev.d, a.w2_b, S.of(&s, .w2).b);
+        const w2 = S.of(&s, .w2);
+        try putAF32T(dev.d, a.w2_a, w2.a, w2.k, r, tbuf);
+        try putF32(dev.d, a.w2_b, w2.b);
     }
     var fused: loop_lora.Fused = .{};
     if (fat) |fb| {
@@ -586,6 +614,7 @@ pub fn upload(gpa: std.mem.Allocator, mode: Mode, host: ?*const HostAdapter, d: 
         .cd_ref = sh.cd_ref,
         .round = if (host) |h| h.meta.round else .oracle,
         .fused = sh.fused,
+        .decode_bf16 = sh.decode_bf16,
         .anchor_rows = sh.anchor_rows,
         .plan = p,
         .k = dev.k,
@@ -666,6 +695,7 @@ pub fn CtxOf(l: *const Loop) Ctx {
         .sh_cnt_u = l.sh_cnt_u,
         .sh_cnt_d = l.sh_cnt_d,
         .fused = l.fused,
+        .decode_bf16 = l.decode_bf16,
     };
 }
 

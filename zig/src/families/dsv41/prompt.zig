@@ -1568,14 +1568,14 @@ pub fn loopAttnIn(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, 
             try e.blas.gemmBf16OutBf16(f.wkv_b, loop_ops.packedHalfBf16(lx.t, 1), 2 * r, ykv, ld_kv, rows, r, c.head_dim, true);
             return;
         }
-        if (loop_lora.decodeBf16FromEnv()) {
+        if (lx.decode_bf16) {
             try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = ldx, .x_kind = .bf16, .a = f.in_a, .a_kind = .bf16_t, .k = c.hidden, .c = 32, .t = lx.t, .rows = rows });
             try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 0), .t_ld = 32, .b = f.wq_a_b, .b_kind = .bf16_t, .n = c.q_lora, .scale = lx.scale, .out = qa, .ldo = ld_qa, .out_kind = .bf16, .rows = rows });
             try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 1), .t_ld = 32, .b = f.wkv_b, .b_kind = .bf16_t, .n = c.head_dim, .scale = lx.scale, .out = ykv, .ldo = ld_kv, .out_kind = .bf16, .rows = rows });
             return;
         }
     }
-    try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = ldx, .x_kind = .bf16, .a = l.in_a, .k = c.hidden, .c = 32, .t = lx.t, .rows = rows });
+    try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = ldx, .x_kind = .bf16, .a = l.in_a, .a_kind = .f32_t, .k = c.hidden, .c = 32, .t = lx.t, .rows = rows });
     try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 0), .t_ld = 32, .b = l.wq_a_b, .n = c.q_lora, .scale = lx.scale, .out = qa, .ldo = ld_qa, .out_kind = .bf16, .rows = rows });
     try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 1), .t_ld = 32, .b = l.wkv_b, .n = c.head_dim, .scale = lx.scale, .out = ykv, .ldo = ld_kv, .out_kind = .bf16, .rows = rows });
 }
@@ -1591,13 +1591,13 @@ pub fn loopWqB(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: 
             try e.blas.gemmBf16OutBf16(f.wq_b.b, lx.t, r, q, ld_q, rows, r, f.wq_b.n, true);
             return;
         }
-        if (loop_lora.decodeBf16FromEnv()) {
+        if (lx.decode_bf16) {
             try loop_ops.loraA(&lx.k, e.s, .{ .x = qr, .ldx = ld_qr, .x_kind = .bf16, .a = f.wq_b.a, .a_kind = .bf16_t, .k = f.wq_b.k, .c = r, .t = lx.t, .rows = rows });
             try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = f.wq_b.b, .b_kind = .bf16_t, .n = f.wq_b.n, .scale = lx.scale, .out = q, .ldo = ld_q, .out_kind = .bf16, .rows = rows });
             return;
         }
     }
-    try loop_ops.loraA(&lx.k, e.s, .{ .x = qr, .ldx = ld_qr, .x_kind = .bf16, .a = l.wq_b.a, .k = l.wq_b.k, .c = loop_ops.lora_rank, .t = lx.t, .rows = rows });
+    try loop_ops.loraA(&lx.k, e.s, .{ .x = qr, .ldx = ld_qr, .x_kind = .bf16, .a = l.wq_b.a, .a_kind = .f32_t, .k = l.wq_b.k, .c = loop_ops.lora_rank, .t = lx.t, .rows = rows });
     try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = loop_ops.lora_rank, .b = l.wq_b.b, .n = l.wq_b.n, .scale = lx.scale, .out = q, .ldo = ld_q, .out_kind = .bf16, .rows = rows });
 }
 
@@ -1613,13 +1613,13 @@ pub fn loopWoA(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: 
             try e.blas.gemmBf16StridedBatched(f.wo_a_b, o_rank * r, lx.t, r, rows * r, u, uw, o_rank, rows, r, o_rank, groups, true);
             return;
         }
-        if (loop_lora.decodeBf16FromEnv()) {
+        if (lx.decode_bf16) {
             try loop_ops.loraA(&lx.k, e.s, .{ .x = o, .ldx = ld_o, .x_kind = .bf16, .a = f.wo_a_a, .a_kind = .bf16_t, .k = gk, .c = r, .t = lx.t, .rows = rows, .groups = groups, .x_gstride = gk, .a_gstride = gk * r });
             try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = f.wo_a_b, .b_kind = .bf16_t, .n = o_rank, .scale = lx.scale, .out = u, .ldo = uw, .out_kind = .bf16, .rows = rows, .groups = groups, .t_gstride = rows * r, .b_gstride = r * o_rank, .o_gstride = o_rank });
             return;
         }
     }
-    try loop_ops.loraA(&lx.k, e.s, .{ .x = o, .ldx = ld_o, .x_kind = .bf16, .a = l.wo_a_a, .k = gk, .c = r, .t = lx.t, .rows = rows, .groups = groups, .x_gstride = gk, .a_gstride = gk * r });
+    try loop_ops.loraA(&lx.k, e.s, .{ .x = o, .ldx = ld_o, .x_kind = .bf16, .a = l.wo_a_a, .a_kind = .f32_t, .k = gk, .c = r, .t = lx.t, .rows = rows, .groups = groups, .x_gstride = gk, .a_gstride = gk * r });
     try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = l.wo_a_b, .n = o_rank, .scale = lx.scale, .out = u, .ldo = uw, .out_kind = .bf16, .rows = rows, .groups = groups, .t_gstride = rows * r, .b_gstride = r * o_rank, .o_gstride = o_rank });
 }
 
@@ -1635,13 +1635,13 @@ pub fn loopWoB(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: 
             try e.blas.gemmBf16(f.wo_b.b, lx.t, r, out, d, rows, r, d, true); // fp32 out (the row-parallel partial)
             return;
         }
-        if (loop_lora.decodeBf16FromEnv()) {
+        if (lx.decode_bf16) {
             try loop_ops.loraA(&lx.k, e.s, .{ .x = u, .ldx = uw, .x_kind = .bf16, .a = f.wo_b.a, .a_kind = .bf16_t, .k = f.wo_b.k, .c = r, .t = lx.t, .rows = rows });
             try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = f.wo_b.b, .b_kind = .bf16_t, .n = d, .scale = lx.scale, .out = out, .ldo = d, .out_kind = .f32, .rows = rows });
             return;
         }
     }
-    try loop_ops.loraA(&lx.k, e.s, .{ .x = u, .ldx = uw, .x_kind = .bf16, .a = l.wo_b.a, .k = l.wo_b.k, .c = loop_ops.lora_rank, .t = lx.t, .rows = rows });
+    try loop_ops.loraA(&lx.k, e.s, .{ .x = u, .ldx = uw, .x_kind = .bf16, .a = l.wo_b.a, .a_kind = .f32_t, .k = l.wo_b.k, .c = loop_ops.lora_rank, .t = lx.t, .rows = rows });
     try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = loop_ops.lora_rank, .b = l.wo_b.b, .n = d, .scale = lx.scale, .out = out, .ldo = d, .out_kind = .f32, .rows = rows });
 }
 
@@ -2127,7 +2127,7 @@ pub fn loopSharedTotal(e: *const Engine, ch: *const Chunk, x: u64, n: usize, l: 
             tr(e, "sh_lora_w1");
             try e.blas.gemmBf16(f.w3_b, loop_ops.packedHalfBf16(lx.t, 1), 2 * r, pa_, il, n, r, il, true);
             tr(e, "sh_lora_w3");
-        } else if (lx.fused and loop_lora.decodeBf16FromEnv()) {
+        } else if (lx.fused and lx.decode_bf16) {
             const f = &l.fused;
             try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = d, .x_kind = .bf16, .a = f.sh_a, .a_kind = .bf16_t, .k = d, .c = 32, .t = lx.t, .rows = n });
             tr(e, "sh_lora_a");
@@ -2136,7 +2136,7 @@ pub fn loopSharedTotal(e: *const Engine, ch: *const Chunk, x: u64, n: usize, l: 
             try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 1), .t_ld = 32, .b = f.w3_b, .b_kind = .bf16_t, .n = il, .scale = lx.scale, .out = pa_, .ldo = il, .out_kind = .f32, .rows = n });
             tr(e, "sh_lora_w3");
         } else {
-            try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = d, .x_kind = .bf16, .a = l.sh_a, .k = d, .c = 32, .t = lx.t, .rows = n });
+            try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = d, .x_kind = .bf16, .a = l.sh_a, .a_kind = .f32_t, .k = d, .c = 32, .t = lx.t, .rows = n });
             tr(e, "sh_lora_a");
             try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 0), .t_ld = 32, .b = l.w1_b, .n = il, .scale = lx.scale, .out = pm_, .ldo = il, .out_kind = .f32, .rows = n });
             tr(e, "sh_lora_w1");
@@ -2162,13 +2162,13 @@ pub fn loopSharedTotal(e: *const Engine, ch: *const Chunk, x: u64, n: usize, l: 
             try e.blas.gemmBf16OutBf16(f.w2.a, lx.sh_hh, il, lx.t, r, n, f.w2.k, r, false);
             try e.blas.gemmBf16(f.w2.b, lx.t, r, lx.sh_out, d, n, r, d, true);
             tr(e, "sh_lora_down");
-        } else if (lx.fused and loop_lora.decodeBf16FromEnv()) {
+        } else if (lx.fused and lx.decode_bf16) {
             const f = &l.fused;
             try loop_ops.loraA(&lx.k, e.s, .{ .x = lx.sh_hh, .ldx = il, .x_kind = .bf16, .a = f.w2.a, .a_kind = .bf16_t, .k = f.w2.k, .c = r, .t = lx.t, .rows = n });
             try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = f.w2.b, .b_kind = .bf16_t, .n = d, .scale = lx.scale, .out = lx.sh_out, .ldo = d, .out_kind = .f32, .rows = n });
             tr(e, "lora_down");
         } else {
-            try loop_ops.loraA(&lx.k, e.s, .{ .x = lx.sh_hh, .ldx = il, .x_kind = .bf16, .a = l.w2.a, .k = l.w2.k, .c = r, .t = lx.t, .rows = n });
+            try loop_ops.loraA(&lx.k, e.s, .{ .x = lx.sh_hh, .ldx = il, .x_kind = .bf16, .a = l.w2.a, .a_kind = .f32_t, .k = l.w2.k, .c = r, .t = lx.t, .rows = n });
             try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = l.w2.b, .n = d, .scale = lx.scale, .out = lx.sh_out, .ldo = d, .out_kind = .f32, .rows = n });
             tr(e, "sh_lora_down");
         }
