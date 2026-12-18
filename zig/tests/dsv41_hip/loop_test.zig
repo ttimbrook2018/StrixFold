@@ -143,7 +143,7 @@ const Case = struct {
     kind: Kind,
 };
 
-const Kind = enum { entry, lora, woa, row_local };
+const Kind = enum { entry, entry_fast, lora, woa, row_local };
 
 fn upload(e: *const Env, items: anytype) !gpu.DeviceBuffer {
     return gpu.DeviceBuffer.fromHost(e.d, std.mem.sliceAsBytes(items));
@@ -314,6 +314,81 @@ fn checkEntry(r: *Receipt, e: *const Env, c: Case) !void {
     try r.expect(mid_rel <= 6e-6 and stat_rel <= 6e-6, "entry intermediates exceed tolerance", .{});
     try r.expect(oracle_bad == 0, "entry_out with oracle mid/stat exceeds tolerance", .{});
     try r.expect(full_rel <= 1e-2, "entry composition exceeds relative tolerance", .{});
+}
+
+/// The hipBLAS entry path: entry_prep + Sgemm [tile, 2D] @ A + Sgemm mid @ B + entry_apply, tiled at 256 rows, vs
+/// the oracle's mid/stat and bf16 output.
+fn checkEntryFast(r: *Receipt, e: *const Env, c: Case) !void {
+    var f = try Fixture.open(e.gpa, e.io, c.name);
+    defer f.close(e.io);
+    const rows = try f.dim("anchor", 0);
+    const hc = try f.dim("anchor", 1);
+    const d = try f.dim("anchor", 2);
+    const rank = try f.dim("a", 1);
+    try r.expect(rows == c.rows and hc == 4 and d == 5120 and rank == 128, "unexpected entry shape {d}x{d}x{d} rank {d}", .{ rows, hc, d, rank });
+    const n = rows * hc;
+    const anchor = try f.bf16s("anchor");
+    const s = try f.bf16s("s");
+    const a = try f.f32s("a");
+    const b = try f.f32s("b");
+    const gs = try f.f32s("gs");
+    const gm = try f.f32s("gm");
+    const mid_want = try f.f32s("mid");
+    const stat_want = try f.f32s("stat");
+    const out_want = try f.bf16s("out");
+    var d_anchor = try upload(e, anchor);
+    defer d_anchor.free();
+    var d_s = try upload(e, s);
+    defer d_s.free();
+    var d_a = try upload(e, a);
+    defer d_a.free();
+    var d_b = try upload(e, b);
+    defer d_b.free();
+    var d_gs = try upload(e, gs);
+    defer d_gs.free();
+    var d_gm = try upload(e, gm);
+    defer d_gm.free();
+    const tile: usize = 256;
+    var d_x = try gpu.DeviceBuffer.alloc(e.d, tile * 2 * d * 4);
+    defer d_x.free();
+    var d_mid = try gpu.DeviceBuffer.alloc(e.d, tile * rank * 4);
+    defer d_mid.free();
+    var d_stat = try gpu.DeviceBuffer.alloc(e.d, tile * 4 * 4);
+    defer d_stat.free();
+    var d_out = try gpu.DeviceBuffer.alloc(e.d, n * d * 2);
+    defer d_out.free();
+    var d_ws = try gpu.DeviceBuffer.alloc(e.d, dsv41.blas.Blas.workspace_bytes);
+    defer d_ws.free();
+    var bl = try dsv41.blas.Blas.open(e.s, d_ws.ptr);
+    defer bl.close();
+    const got_mid = try e.gpa.alloc(f32, n * rank);
+    defer e.gpa.free(got_mid);
+    const got_stat = try e.gpa.alloc(f32, n * 4);
+    defer e.gpa.free(got_stat);
+    const got_out = try e.gpa.alloc(u16, n * d);
+    defer e.gpa.free(got_out);
+    var r0: usize = 0;
+    while (r0 < n) : (r0 += tile) {
+        const tr = @min(tile, n - r0);
+        const ao = d_anchor.ptr + r0 * d * 2;
+        const so = d_s.ptr + r0 * d * 2;
+        try loop.entryPrep(&e.k, e.s, ao, so, d_x.ptr, d_stat.ptr, tr, d);
+        try bl.xTimesW(d_x.ptr, d_a.ptr, d_mid.ptr, tr, 2 * d, rank);
+        try bl.xTimesW(d_mid.ptr, d_b.ptr, d_x.ptr, tr, rank, d);
+        try loop.entryApply(&e.k, e.s, ao, so, d_stat.ptr, d_x.ptr, d_gs.ptr, d_gm.ptr, d_out.ptr + r0 * d * 2, tr, hc, d);
+        try e.s.synchronize();
+        try d_mid.download(0, std.mem.sliceAsBytes(got_mid[r0 * rank ..][0 .. tr * rank]));
+        try d_stat.download(0, std.mem.sliceAsBytes(got_stat[r0 * 4 ..][0 .. tr * 4]));
+    }
+    try e.s.synchronize();
+    try d_out.download(0, std.mem.sliceAsBytes(got_out));
+    const mid_rel = ref.normRel(got_mid, mid_want);
+    const stat_rel = ref.normRel(got_stat, stat_want);
+    const full_rel = bf16NormRel(got_out, out_want);
+    const full_abs = bf16MaxAbs(got_out, out_want);
+    r.note("rows {d}: prep+Sgemm mid rel {e:.3}, stat rel {e:.3}, out rel {e:.3} maxabs {e:.3}", .{ rows, mid_rel, stat_rel, full_rel, full_abs });
+    try r.expect(mid_rel <= 6e-6 and stat_rel <= 6e-6, "entry fast intermediates exceed tolerance", .{});
+    try r.expect(full_rel <= 1e-2, "entry fast output exceeds relative tolerance", .{});
 }
 
 fn checkLoopCd(r: *Receipt, e: *const Env, c: Case) !void {
@@ -776,6 +851,9 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .name = "entry_t1", .rows = 1, .kind = .entry },
         .{ .name = "entry_prefill", .rows = 5, .kind = .entry },
         .{ .name = "entry_chunk", .rows = 2048, .kind = .entry },
+        .{ .name = "entry_t1", .rows = 1, .kind = .entry_fast },
+        .{ .name = "entry_prefill", .rows = 5, .kind = .entry_fast },
+        .{ .name = "entry_chunk", .rows = 2048, .kind = .entry_fast },
         .{ .name = "rep_t1", .rows = 1, .kind = .lora },
         .{ .name = "rep_prefill", .rows = 5, .kind = .lora },
         .{ .name = "rep_chunk", .rows = 2048, .kind = .lora },
@@ -795,6 +873,7 @@ pub fn main(init: std.process.Init) !u8 {
     for (cases) |c| {
         switch (c.kind) {
             .entry => try r.run(c.name, checkEntry, .{ &e, c }),
+            .entry_fast => try r.run(c.name, checkEntryFast, .{ &e, c }),
             .lora => try r.run(c.name, checkLora, .{ &e, c }),
             .woa => try r.run(c.name, checkWoa, .{ &e, c }),
             .row_local => try r.run(c.name, checkRowLocal, .{ &e, c }),
