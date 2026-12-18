@@ -84,6 +84,15 @@ pub const Blas = struct {
         try check(b.api.hipblasSgemm(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), @intCast(k), @ptrFromInt(x), @intCast(k), &zero, @ptrFromInt(out), @intCast(n)), "hipblasSgemm");
     }
 
+    /// torch.matmul of x [rows, k] fp32 and w [k, n] fp32 (both row-major, no transpose): out [rows, n] fp32, row
+    /// stride n. Column-major C^T [n, rows] = W^T [n, k] * X^T [k, rows] through hipblasSgemm transa N, transb N (the
+    /// stored row-major w is W^T column-major with lda n, x is X^T with ldb k): entry_mid's [rs, 2D] @ A[2D, 128].
+    pub fn xTimesW(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize) Error!void {
+        const one: f32 = 1;
+        const zero: f32 = 0;
+        try check(b.api.hipblasSgemm(b.handle, .n, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), @intCast(n), @ptrFromInt(x), @intCast(k), &zero, @ptrFromInt(out), @intCast(n)), "hipblasSgemm");
+    }
+
     /// out [rows, n] fp32 (rows ldo apart) = x [rows, k] bf16 (rows ldx apart) . w^T, or out + that when `accumulate`
     /// (beta 1), w bf16 [n, k] (dense.zig's prompt chunks: a dense projection's rank slice): xwT's column-major call
     /// through GemmEx, bf16 inputs, fp32 output and compute.

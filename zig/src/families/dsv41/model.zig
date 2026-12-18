@@ -1569,6 +1569,30 @@ pub const Model = struct {
     /// pass 1 restores them.
     const LoopAnchor = struct { sh: prompt.Shared = .{}, pending: bool = false };
 
+    /// The hipBLAS entry path for a loop turn: per tile of entry_tile_rows row-streams, entry_prep writes the
+    /// normalized [ns | na] fp32 rows, Sgemm [tile, 2D] @ A -> mid [tile, 128], Sgemm mid @ B -> delta [tile, D], then
+    /// entry_apply writes the bf16 output. The fp32 entry weights, normalized rows and stat arithmetic match
+    /// loop_ops.entry; the GEMMs' reduction order is hipBLAS's.
+    fn entryBlas(m: *Model, lp: *loop_resident.Loop, ch: *prompt.Chunk, n: usize) !void {
+        const e = &m.eng;
+        const c = e.c;
+        const d = c.hidden;
+        const hc = c.hc;
+        const ew = lp.entry orelse return error.NoLoopEntry;
+        const rs = n * hc;
+        var r0: usize = 0;
+        while (r0 < rs) : (r0 += loop_resident.entry_tile_rows) {
+            const tr = @min(loop_resident.entry_tile_rows, rs - r0);
+            const a_ptr = lp.anchor_h + r0 * d * 2;
+            const s_ptr = ch.h + r0 * d * 2;
+            const o_ptr = ch.h_alt + r0 * d * 2;
+            try loop_ops.entryPrep(&lp.k, e.s, a_ptr, s_ptr, lp.e_x, lp.e_stat, tr, d);
+            try e.blas.xTimesW(lp.e_x, ew.a, lp.e_mid, tr, 2 * d, loop_ops.entry_rank);
+            try e.blas.xTimesW(lp.e_mid, ew.b, lp.e_x, tr, loop_ops.entry_rank, d);
+            try loop_ops.entryApply(&lp.k, e.s, a_ptr, s_ptr, lp.e_stat, lp.e_x, ew.gs, ew.gm, o_ptr, tr, hc, d);
+        }
+    }
+
     /// The loop turn. Zero mode stashes/restores the anchor's pending MoE gather so pass 1 replays stock's fused path
     /// bit-exactly. R5-A posts the prelude/pass-0 gathers first, then enters pass 1 from the posted anchor and pass 0.
     fn loopTurn(m: *Model, lp: *loop_resident.Loop, ch: *prompt.Chunk, sh: *prompt.Shared, anchor: *LoopAnchor, pass_idx: u1) !void {
@@ -1614,9 +1638,9 @@ pub const Model = struct {
             }
             return;
         }
-        const ew = lp.entry orelse return error.NoLoopEntry;
+        _ = lp.entry orelse return error.NoLoopEntry;
         prompt.tr(e, "entry_start");
-        try loop_ops.entry(&lp.k, e.s, lp.anchor_h, ch.h, ew, lp.e_mid, lp.e_stat, ch.h_alt, n, c.hc, c.hidden);
+        try entryBlas(m, lp, ch, n);
         prompt.tr(e, "entry_done");
         // Entry has consumed the prelude anchor. Reuse anchor_h for LoopCD's reference: after pass 0,
         // ch.h is s0 (the first recurrent state), not h0 (the prelude state). Depth 2's `first` and

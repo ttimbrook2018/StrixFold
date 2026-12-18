@@ -80,6 +80,8 @@ pub const params = struct {
     pub const LoopLoraB = loop_ops.params.LoraB;
     pub const LoopEntryMid = loop_ops.params.EntryMid;
     pub const LoopEntryOut = loop_ops.params.EntryOut;
+    pub const LoopEntryPrep = loop_ops.params.EntryPrep;
+    pub const LoopEntryApply = loop_ops.params.EntryApply;
     pub const LoopReduceAdd = loop_ops.params.ReduceAdd;
     pub const LoopCd = loop_ops.params.LoopCd;
     pub const GroupPlace = extern struct { pick: u64, counts: u64, ids: u64, count: u64, members: u64, p: i32, slots: i32, e: i32, maxm: i32 };
@@ -138,6 +140,8 @@ pub fn loop(kit: *const gpu.Kit) !loop_ops.Kernels {
         .lora_b = try bind(kit, "loop.lora_b", p.LoopLoraB),
         .entry_mid = try bind(kit, "loop.entry_mid", p.LoopEntryMid),
         .entry_out = try bind(kit, "loop.entry_out", p.LoopEntryOut),
+        .entry_prep = try bind(kit, "loop.entry_prep", p.LoopEntryPrep),
+        .entry_apply = try bind(kit, "loop.entry_apply", p.LoopEntryApply),
         .reduce_add = try bind(kit, "loop.reduce_add", p.LoopReduceAdd),
         .loop_cd = try bind(kit, "loop.cd", p.LoopCd),
     };
@@ -627,12 +631,14 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x4000, 5120, 5120, 6, true), .{.{ dk.edit.?, p.DenseEdit }});
 
     // R5-A loop adapter kernels: entry, LoRA (replicated, column, row-local narrowed), and row reduction
-    const lk: loop_ops.Kernels = .{ .lora_a = fake(&n), .lora_b = fake(&n), .entry_mid = fake(&n), .entry_out = fake(&n), .reduce_add = fake(&n), .loop_cd = fake(&n) };
+    const lk: loop_ops.Kernels = .{ .lora_a = fake(&n), .lora_b = fake(&n), .entry_mid = fake(&n), .entry_out = fake(&n), .entry_prep = fake(&n), .entry_apply = fake(&n), .reduce_add = fake(&n), .loop_cd = fake(&n) };
     try expectPacked(loop_ops.loraA(&lk, s, .{ .x = 0x1000, .ldx = 5120, .x_kind = .bf16, .a = 0x2000, .k = 5120, .c = 32, .t = 0x3000, .rows = 2048 }), .{.{ lk.lora_a, p.LoopLoraA }});
     try expectPacked(loop_ops.loraB(&lk, s, .{ .t = 0x1000, .t_ld = 32, .b = 0x2000, .n = 16384, .scale = 2.0, .out = 0x3000, .ldo = 16384, .out_kind = .bf16, .rows = 2048 }), .{.{ lk.lora_b, p.LoopLoraB }});
     try expectPacked(loop_ops.loraB(&lk, s, .{ .t = 0x1000, .t_ld = 16, .b = 0x2000, .n = 5120, .scale = 2.0, .out = 0x3000, .ldo = 5120, .out_kind = .local_bf16, .rows = 5, .groups = 4, .t_gstride = 80, .b_gstride = 16 * 5120, .o_gstride = 5120 }), .{.{ lk.lora_b, p.LoopLoraB }});
     const ew: loop_ops.EntryW = .{ .gs = 0x4000, .gm = 0x5000, .a = 0x6000, .b = 0x7000 };
     try expectPacked(loop_ops.entry(&lk, s, 0x1000, 0x2000, ew, 0x8000, 0x9000, 0xa000, 1, 4, 5120), .{ .{ lk.entry_mid, p.LoopEntryMid }, .{ lk.entry_out, p.LoopEntryOut } });
+    try expectPacked(loop_ops.entryPrep(&lk, s, 0x1000, 0x2000, 0x3000, 0x4000, 256, 5120), .{.{ lk.entry_prep, p.LoopEntryPrep }});
+    try expectPacked(loop_ops.entryApply(&lk, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 256, 4, 5120), .{.{ lk.entry_apply, p.LoopEntryApply }});
     try expectPacked(loop_ops.reduceAdd(&lk, s, 0x1000, 0x2000, 0x3000, 0x4000, 5 * 5120), .{.{ lk.reduce_add, p.LoopReduceAdd }});
     try expectPacked(loop_ops.loopCd(&lk, s, 0x1000, 0x2000, 0x3000, 0.3, 20, 5120), .{.{ lk.loop_cd, p.LoopCd }});
     try std.testing.expectError(error.EntryInPlace, loop_ops.entryOut(&lk, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x1000, 1, 4, 5120));

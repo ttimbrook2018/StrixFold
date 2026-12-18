@@ -81,6 +81,14 @@ pub const Blas = struct {
         try b.check(b.api.cublasSgemm_v2(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, @intCast(k), x, @intCast(k), &zero, out, @intCast(n)));
     }
 
+    /// torch.matmul of x [rows, k] fp32 and w [k, n] fp32 (both row-major, no transpose): out [rows, n] fp32, row
+    /// stride n: column-major C^T = W^T x^T through cublasSgemm_v2 transa N, transb N (the loop entry's GEMM).
+    pub fn xTimesW(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize) Error!void {
+        const one: f32 = 1;
+        const zero: f32 = 0;
+        try b.check(b.api.cublasSgemm_v2(b.handle, .n, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, @intCast(n), x, @intCast(k), &zero, out, @intCast(n)));
+    }
+
     /// torch.matmul of x [rows, k] fp32 (row-major) and v [1, k] fp32 transposed (the DSpark confidence head): out [rows]
     /// fp32. A [k, 1] column is contiguous by torch's rules (a size-1 dimension's stride is not checked), so torch
     /// issues C^T = v^T x^T untransposed: transa N, transb N, m = 1, n = rows, lda = 1, ldb = k, ldc = 1 (cuBLAS runs it

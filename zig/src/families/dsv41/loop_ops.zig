@@ -84,6 +84,26 @@ pub const params = struct {
         hc: i32,
         d: i32,
     };
+    pub const EntryPrep = extern struct {
+        anchor: u64,
+        s: u64,
+        x: u64,
+        stat: u64,
+        rs: i32,
+        d: i32,
+    };
+    pub const EntryApply = extern struct {
+        anchor: u64,
+        s: u64,
+        stat: u64,
+        delta: u64,
+        gs: u64,
+        gm: u64,
+        out: u64,
+        rs: i32,
+        hc: i32,
+        d: i32,
+    };
     pub const ReduceAdd = extern struct {
         base: u64,
         delta0: u64,
@@ -107,6 +127,8 @@ pub const Kernels = struct {
     lora_b: gpu.Function,
     entry_mid: gpu.Function,
     entry_out: gpu.Function,
+    entry_prep: gpu.Function,
+    entry_apply: gpu.Function,
     reduce_add: gpu.Function,
     loop_cd: gpu.Function,
 };
@@ -230,6 +252,32 @@ pub fn entryOut(k: *const Kernels, s: gpu.Stream, anchor: u64, sv: u64, stat: u6
 pub fn entry(k: *const Kernels, s: gpu.Stream, anchor: u64, sv: u64, e: EntryW, mid: u64, stat: u64, out: u64, rows: usize, hc: usize, d: usize) !void {
     try entryMid(k, s, anchor, sv, e.a, mid, stat, rows * hc, d);
     try entryOut(k, s, anchor, sv, stat, mid, e.b, e.gs, e.gm, out, rows, hc, d);
+}
+
+/// tf_ds_loop_entry_prep over `rs` row-streams: grid rs, block 128. Writes normalized [ns | na] rows fp32 [rs, 2D].
+pub fn entryPrep(k: *const Kernels, s: gpu.Stream, anchor: u64, sv: u64, x: u64, stat: u64, rs: usize, d: usize) !void {
+    if (rs == 0) return;
+    if (d == 0 or d > max_entry_d) return error.BadEntryWidth;
+    var args: gpu.Args = .{};
+    args.add(anchor);
+    args.add(sv);
+    args.add(x);
+    args.add(stat);
+    args.add(try i32v(rs));
+    args.add(try i32v(d));
+    try gpu.launch.launch(k.entry_prep, .{ .grid = .{ .x = @intCast(rs) }, .block = .{ .x = 128 } }, s, &args);
+}
+
+/// tf_ds_loop_entry_apply over `rs` row-streams with the Sgemm delta [rs, D] fp32: grid (rs, ceil(D/256)), block 256.
+pub fn entryApply(k: *const Kernels, s: gpu.Stream, anchor: u64, sv: u64, stat: u64, delta: u64, gs: u64, gm: u64, out: u64, rs: usize, hc: usize, d: usize) !void {
+    if (rs == 0) return;
+    if (d == 0 or d > max_entry_d or hc == 0) return error.BadEntryWidth;
+    var args: gpu.Args = .{};
+    for ([_]u64{ anchor, sv, stat, delta, gs, gm, out }) |v| args.add(v);
+    args.add(try i32v(rs));
+    args.add(try i32v(hc));
+    args.add(try i32v(d));
+    try gpu.launch.launch(k.entry_apply, .{ .grid = .{ .x = @intCast(rs), .y = @intCast((d + 255) / 256) }, .block = .{ .x = 256 } }, s, &args);
 }
 
 /// out = bf16(base + bf16(delta0 + delta1)); grid-stride 256-thread blocks, at most 65535 blocks.

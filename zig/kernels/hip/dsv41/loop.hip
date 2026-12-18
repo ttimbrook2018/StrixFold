@@ -240,6 +240,74 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_loop_entry_out(const tf_
     out[row * D + n] = tf_ds_loop_bf16_round(__fadd_rn(t3, t4));
 }
 
+// entry_prep: the per-row-stream normalization + stats of entry_mid, writing the normalized [ns | na] fp32 rows
+// (2D floats a row) for the hipBLAS Sgemm path on prompt chunks. Same 128-thread reductions as entry_mid.
+extern "C" __global__ void __launch_bounds__(128) tf_ds_loop_entry_prep(const tf_ds_loop_bf16* anchor,
+                                                                         const tf_ds_loop_bf16* s, float* xout, float* stat,
+                                                                         int32_t RS, int32_t D) {
+    __shared__ float af[TF_DS_LOOP_MAX_D];
+    __shared__ float sf[TF_DS_LOOP_MAX_D];
+    __shared__ float red[4];
+    (void)RS;
+    const int64_t row = blockIdx.x;
+    const int32_t tid = threadIdx.x;
+    const tf_ds_loop_bf16* ar = anchor + row * D;
+    const tf_ds_loop_bf16* sr = s + row * D;
+    float sa = 0.0f, ss = 0.0f;
+    for (int32_t k = tid; k < D; k += 128) {
+        const float a = tf_ds_loop_bf16_float(ar[k]);
+        const float v = tf_ds_loop_bf16_float(sr[k]);
+        af[k] = a;
+        sf[k] = v;
+        sa = __fmaf_rn(a, a, sa);
+        ss = __fmaf_rn(v, v, ss);
+    }
+    const float fd = (float)D;
+    const float ra = __fsqrt_rn(__fadd_rn(__fdiv_rn(tf_ds_loop_block_sum128(sa, red), fd), 1e-6f));
+    const float rs = __fsqrt_rn(__fadd_rn(__fdiv_rn(tf_ds_loop_block_sum128(ss, red), fd), 1e-6f));
+    float sn = 0.0f;
+    float* xr = xout + row * (int64_t)2 * D;
+    for (int32_t k = tid; k < D; k += 128) {
+        const float ns = __fdiv_rn(sf[k], rs);
+        sf[k] = ns;
+        af[k] = __fdiv_rn(af[k], ra);
+        sn = __fmaf_rn(ns, ns, sn);
+        xr[k] = ns;
+        xr[D + k] = af[k];
+    }
+    const float rn = __fsqrt_rn(__fadd_rn(__fdiv_rn(tf_ds_loop_block_sum128(sn, red), fd), 1e-6f));
+    if (tid == 0) {
+        float* st = stat + row * 4;
+        st[0] = ra;
+        st[1] = rs;
+        st[2] = rn;
+        st[3] = __fdiv_rn(ra, rn);
+    }
+}
+
+// entry_apply: entry_out's epilogue with the delta precomputed by the Sgemm (delta [row, D] fp32).
+extern "C" __global__ void __launch_bounds__(256) tf_ds_loop_entry_apply(const tf_ds_loop_bf16* anchor,
+                                                                          const tf_ds_loop_bf16* s, const float* stat,
+                                                                          const float* delta, const float* gs,
+                                                                          const float* gm, tf_ds_loop_bf16* out,
+                                                                          int32_t RS, int32_t hc, int32_t D) {
+    (void)RS;
+    const int64_t row = blockIdx.x;
+    const int32_t j = row % hc;
+    const int32_t n = blockIdx.y * 256 + threadIdx.x;
+    if (n >= D) return;
+    const float rs = stat[row * 4 + 1];
+    const float q = stat[row * 4 + 3];
+    const float a = tf_ds_loop_bf16_float(anchor[row * D + n]);
+    const float ns = __fdiv_rn(tf_ds_loop_bf16_float(s[row * D + n]), rs);
+    const float s_hat = __fmul_rn(ns, q);
+    const float t1 = __fsub_rn(s_hat, a);
+    const float t2 = __fmul_rn(tanhf(gs[(int64_t)j * D + n]), t1);
+    const float t3 = __fadd_rn(a, t2);
+    const float t4 = __fmul_rn(gm[(int64_t)j * D + n], delta[row * D + n]);
+    out[row * D + n] = tf_ds_loop_bf16_round(__fadd_rn(t3, t4));
+}
+
 extern "C" __global__ void __launch_bounds__(128) tf_ds_loop_cd(const tf_ds_loop_bf16* final,
                                                                   const tf_ds_loop_bf16* reference,
                                                                   tf_ds_loop_bf16* out, float omega,
