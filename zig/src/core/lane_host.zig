@@ -121,9 +121,9 @@ pub const LaneHost = struct {
         fn kept(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
             const job: *Job = @ptrCast(@alignCast(ptr));
             job.reported(); // before a keep can evict the entry the pass restored
-            // Stock (T=1) states are kept too and tagged in the backend (lanes.Snap.has_pass1): a stock request can
-            // resume either kind (a looped state's pass-0 ring is the stock ring), while a looped request refuses a
-            // stock state's missing pass-1 rings and runs from 0 (or from a looped disk state).
+            // States are tagged in the backend (lanes.Snap.has_pass1) with the mode that saved them: a looped request
+            // refuses a stock state's missing pass-1 rings, and a stock request refuses a looped state's looped coda
+            // and drafter rings, so each runs from 0 (or from a state of its own mode on disk) when its mode is absent.
             if (job.request.images.len > 0 and job.key == null) return; // keyed by tokens: an image's are its placeholder's
             const store = job.host.cache orelse return;
             job.host.cache_lock.lockUncancelable(job.host.io);

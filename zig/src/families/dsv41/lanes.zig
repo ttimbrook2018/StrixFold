@@ -713,7 +713,7 @@ pub const Snap = struct {
     wanted: u64 = 0, // when a request first waited for the live stream that holds these rows (placeKept; 0: none)
     end: usize = 0, // the extent end of the stream that kept it (placement holds [base, end) back while room allows)
     path: u64 = 0, // its key ids [0, at) hashed (pathKey): keptOver tells this prompt's own longer states from others'
-    has_pass1: bool = false, // its pass-1 core rings are valid for a T=2 resume (a looped request saved it)
+    has_pass1: bool = false, // its pass-1 core rings are valid for a T=2 resume (a looped request saved it); a stock request refuses it for stock exactness
 };
 
 /// Kept states this long or longer say so in the log when they go stale (their prompts then run again from 0).
@@ -747,6 +747,7 @@ const Refusal = enum {
     near_end, // the prompt ends within the window past it: its replay starts before the state
     images, // the prompt has images but no cache key: it runs whole and keeps nothing
     stock_state, // it was kept by a stock (T=1) request: no pass-1 rings for a looped (T=2) resume
+    loop_state, // it was kept by a looped (T=2) request: its coda and drafter rings are not stock's
 
     fn says(r: Refusal) []const u8 {
         return switch (r) {
@@ -757,9 +758,24 @@ const Refusal = enum {
             .near_end => "the prompt ends within the window past it",
             .images => "the prompt has images but no cache key",
             .stock_state => "it was kept by a non-looped request",
+            .loop_state => "it was kept by a looped request",
         };
     }
 };
+
+/// A kept state's mode: a loop-capable model resumes only a state saved by the same mode (a stock state lacks pass-1
+/// rings for a looped request; a looped state's coda and drafter rings are not stock's).
+fn keptModeRefusal(loop_capable: bool, want_pass1: bool, sn: *const Snap) ?Refusal {
+    if (!loop_capable or sn.has_pass1 == want_pass1) return null;
+    return if (want_pass1) .stock_state else .loop_state;
+}
+
+/// Whether a cut-in must wait for the paused pass because its kept state cannot be resumed. A mode mismatch is not a
+/// lost state: the cut-in runs from 0 without aborting.
+fn cutInAbort(refusing: ?Refusal, held: bool) bool {
+    const r = refusing orelse return false;
+    return held and r != .stock_state and r != .loop_state;
+}
 
 /// Every kept state a prompt does not resume says why in the log (a dropped one is not read).
 fn noteRefusal(sn: *const Snap, len: usize, why: Refusal, then: []const u8) void {
@@ -1169,14 +1185,16 @@ pub const Lanes = struct {
         if (s.reuse.saved) |p| {
             const sn: *Snap = @ptrCast(@alignCast(p));
             // (a prompt with images and no cache key from the host: it runs whole and keeps nothing)
-            const want_pass1 = s.wantsLoop() and self.m.loop_resident != null;
-            const refusing: ?Refusal = if (!keyed) .images else if (want_pass1 and !sn.has_pass1) .stock_state else self.refusal(sn, len);
+            const loop_capable = self.m.loop_resident != null;
+            const want_pass1 = s.wantsLoop() and loop_capable;
+            const mode_refusal: ?Refusal = if (!keyed) .images else keptModeRefusal(loop_capable, want_pass1, sn);
+            const refusing: ?Refusal = if (mode_refusal) |r| r else self.refusal(sn, len);
             // a cut-in reads what the host counted, or waits for the paused pass (sf-disk's): no frame sent yet
-            if (refusing != null and self.held != null) return error.KeptStateLost;
+            if (cutInAbort(refusing, self.held != null)) return error.KeptStateLost;
             if (refusing) |r| {
                 noteRefusal(sn, len, r, if (self.disk != null) "it runs from 0 or from a state on disk" else "it runs from 0");
-                // a stock state is not this looped request's: keep it in the store for a stock resume, not a failure
-                s.reuse_failed = r != .stock_state;
+                // a mode-mismatched state is not this request's: keep it in the store for its mode, not a failure
+                s.reuse_failed = r != .stock_state and r != .loop_state;
                 why = r.says();
             } else kept = sn;
         }
@@ -3254,6 +3272,24 @@ test "a resume whose extent leaves the pool and cannot move: its source goes sta
     try d.tier.states.put(gpa, d.chain.items[3], .{ .k = 4, .bytes = 0, .used = 0, .status = .complete, .keys = &.{} });
     try std.testing.expectEqual(@as(u32, 0), diskLongest(&d, key.len, 128, 4));
     try std.testing.expectEqual(@as(u32, 4), diskLongest(&d, key.len, 128, 0));
+}
+
+test "kept states match modes exactly; a cut-in mode mismatch runs from 0 instead of aborting" {
+    const loop_snap: Snap = .{ .id = 1, .at = 2048, .base = 0, .has_pass1 = true, .buf = undefined };
+    const stock_snap: Snap = .{ .id = 2, .at = 2048, .base = 0, .has_pass1 = false, .buf = undefined };
+    try std.testing.expectEqual(@as(?Refusal, .stock_state), keptModeRefusal(true, true, &stock_snap));
+    try std.testing.expectEqual(@as(?Refusal, .loop_state), keptModeRefusal(true, false, &loop_snap));
+    try std.testing.expect(keptModeRefusal(true, true, &loop_snap) == null);
+    try std.testing.expect(keptModeRefusal(true, false, &stock_snap) == null);
+    try std.testing.expect(keptModeRefusal(false, false, &loop_snap) == null);
+    try std.testing.expectEqualStrings("it was kept by a non-looped request", Refusal.stock_state.says());
+    try std.testing.expectEqualStrings("it was kept by a looped request", Refusal.loop_state.says());
+    try std.testing.expect(!cutInAbort(.stock_state, true));
+    try std.testing.expect(!cutInAbort(.loop_state, true));
+    try std.testing.expect(cutInAbort(.dropped, true));
+    try std.testing.expect(cutInAbort(.stale, true));
+    try std.testing.expect(!cutInAbort(.stock_state, false));
+    try std.testing.expect(!cutInAbort(null, true));
 }
 
 test "a cut-in whose kept state is refused, or lost at its placement, is refused before any frame (KeptStateLost)" {
