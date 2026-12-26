@@ -186,13 +186,22 @@ pub const Disk = struct {
     }
 
     /// A prompt pass begins on key ids `ids` with pictures `spans` (rank 1: as rank 0 sent them): its blocks' keys.
-    pub fn beginPass(d: *Disk, ids: []const u8, spans: []const image_key.KeySpan) void {
+    pub fn beginPass(d: *Disk, ids: []const u8, spans: []const image_key.KeySpan, loop: bool) void {
         const n = ids.len / 4 / block_tokens;
         d.chain.resize(d.gpa, n) catch {
             d.chain.clearRetainingCapacity();
             return;
         };
-        chainKeys(d.h0, ids, spans, d.chain.items);
+        // the mode is part of the key: a stock state and a looped state of the same prompt never collide, so a
+        // request can never resume the other mode's state (the disk twin of keptModeRefusal).
+        var h0 = d.h0;
+        if (loop) {
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update(&h0);
+            h.update("loop");
+            h0 = h.finalResult();
+        }
+        chainKeys(h0, ids, spans, d.chain.items);
         d.passing = true;
         d.streaming = false;
         d.streamed = 0;

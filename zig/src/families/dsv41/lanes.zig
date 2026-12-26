@@ -1082,7 +1082,7 @@ pub const Lanes = struct {
         const cut = self.held != null; // (sf-disk's pass stays the paused prompt's: a cut-in reads and keeps in memory)
         var disk_k: u32 = 0;
         if (self.passDisk()) |d| if (!d.off and keyed) {
-            d.beginPass(std.mem.sliceAsBytes(key), s.cache_spans);
+            d.beginPass(std.mem.sliceAsBytes(key), s.cache_spans, s.wantsLoop());
             const k_min: u32 = if (kept) |sn| @intCast(sn.at / model.chunk_rows) else 0;
             disk_k = diskLongest(d, len, m.cfg.window, k_min);
             if (disk_k > 0) kept = null; // (left kept in memory: not failed)
@@ -1142,7 +1142,7 @@ pub const Lanes = struct {
             }
         }
         // the pictures (spans, digests): rank 1 keys its disk states as rank 0 does (its sequence holds -1 there)
-        try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{});
+        try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{}, s.wantsLoop());
         try m.fillBegin(slot, base);
         const replay = len -| m.cfg.window;
         var start: usize = 0;
@@ -1204,11 +1204,12 @@ pub const Lanes = struct {
     }
 
     /// A pass's fill_begin to rank 1; from then on a paused pass set aside is away (its next chunk resumes it).
-    fn beginPass(self: *Lanes, slot: usize, base: usize, ids: []const i32, spans: []const image_key.KeySpan) !void {
+    fn beginPass(self: *Lanes, slot: usize, base: usize, ids: []const i32, spans: []const image_key.KeySpan, loop: bool) !void {
         const gpa = self.gpa;
         if (try self.begin(.fill_begin)) {
             try self.wire.int(gpa, u32, @intCast(slot));
             try self.wire.int(gpa, u64, base);
+            try self.wire.int(gpa, u8, @intFromBool(loop));
             try self.wire.ids(gpa, ids);
             try fill_spans.write(&self.wire, gpa, spans);
             try self.flush();
@@ -2202,6 +2203,7 @@ const FollowKey = struct {
 fn followBegin(gpa: std.mem.Allocator, r: *Reader, seqs: *[max_streams]std.ArrayList(i32), disk: ?*disk_mod.Disk, passes: *const Passes, key: *FollowKey) !struct { slot: usize, base: usize } {
     const slot: usize = try r.int(u32);
     const base: usize = @intCast(try r.int(u64));
+    const loop = try r.int(u8) != 0;
     if (slot >= max_streams) return error.BadSlot;
     try r.ids(gpa, &seqs[slot]);
     // rank 0's pictures: this rank's disk states keyed alike (its sequence holds -1 there)
@@ -2210,7 +2212,7 @@ fn followBegin(gpa: std.mem.Allocator, r: *Reader, seqs: *[max_streams]std.Array
     try r.end();
     if (!passes.aside) if (disk) |d| {
         try fill_spans.keyIds(gpa, seq, key.spans.items, &key.ids);
-        d.beginPass(std.mem.sliceAsBytes(key.ids.items), key.spans.items);
+        d.beginPass(std.mem.sliceAsBytes(key.ids.items), key.spans.items, loop);
     };
     return .{ .slot = slot, .base = base };
 }
@@ -3252,9 +3254,14 @@ test "a resume whose extent leaves the pool and cannot move: its source goes sta
     var d: disk_mod.Disk = undefined;
     try PassDisk.open(&d, &m, root, 0);
     defer PassDisk.close(&d);
-    d.beginPass(std.mem.sliceAsBytes(key), &.{});
+    d.beginPass(std.mem.sliceAsBytes(key), &.{}, false);
     try d.tier.states.put(gpa, d.chain.items[3], .{ .k = 4, .bytes = 0, .used = 0, .status = .complete, .keys = &.{} });
     try std.testing.expectEqual(@as(u32, 0), diskLongest(&d, key.len, 128, 4));
+    try std.testing.expectEqual(@as(u32, 4), diskLongest(&d, key.len, 128, 0));
+    // the mode is part of the disk key: a looped pass does not see the stock state, and the stock pass does
+    d.beginPass(std.mem.sliceAsBytes(key), &.{}, true);
+    try std.testing.expectEqual(@as(u32, 0), diskLongest(&d, key.len, 128, 0));
+    d.beginPass(std.mem.sliceAsBytes(key), &.{}, false);
     try std.testing.expectEqual(@as(u32, 4), diskLongest(&d, key.len, 128, 0));
 }
 
@@ -3678,9 +3685,9 @@ const PassDisk = struct {
 /// Rank 0's fill_begin for the prompt in `slot`, as fillStart sends it, and its own model on that pass.
 fn testBegin(ln: *Lanes, slot: usize, base: usize) !void {
     const step = ln.step;
-    try ln.beginPass(slot, base, ln.seqs[slot].items, &.{}); // (a text prompt: no pictures)
+    try ln.beginPass(slot, base, ln.seqs[slot].items, &.{}, false); // (a text prompt: no pictures)
     try std.testing.expectEqual(step + 1, ln.step);
-    if (ln.passDisk()) |d| d.beginPass(std.mem.sliceAsBytes(ln.seqs[slot].items), &.{});
+    if (ln.passDisk()) |d| d.beginPass(std.mem.sliceAsBytes(ln.seqs[slot].items), &.{}, false);
     try ln.m.fillBegin(slot, base);
     ln.m.fill_seq = ln.seqs[slot].items;
 }
