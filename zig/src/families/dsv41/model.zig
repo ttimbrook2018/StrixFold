@@ -71,7 +71,8 @@ const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 pub const chunk_rows = 2048;
 
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 fill_chunk's read-ahead plan;
-/// 3 pass draft keys; 5 a pass may pause; 6 fill_begin's pictures; 7 fill_resume; 8 verify's head mode; 9 its want.
+/// 3 pass draft keys; 5 a pass may pause; 6 fill_begin's pictures; 7 fill_resume; 8 verify's head mode; 9 its want;
+/// 10 the loop schedule (verify's loop_on, fill_chunk's loop) alongside the head mode.
 pub const frame_protocol = 10;
 
 /// The prompt chunk buffers' rows: one of `prefill_chunk`, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
