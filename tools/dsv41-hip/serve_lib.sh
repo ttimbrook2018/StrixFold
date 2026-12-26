@@ -41,6 +41,10 @@ serve_load() {
   if [ "${LOOP_DEPTH:-1}" = 1 ]; then
     { [ -z "$LOOP_CD_OMEGA" ] || awk -v x="$LOOP_CD_OMEGA" 'BEGIN { exit !(x == 0) }'; } &&
       [ -z "$LOOP_CD_REF" ] || die "LoopCD (LOOP_CD_OMEGA or LOOP_CD_REF) needs LOOP_DEPTH=2"
+    # the per-request policy and the loop LoRA compute are refused at depth 1: they would silently do nothing
+    [ -z "$LOOP_MODE" ] || die "LOOP_MODE needs LOOP_DEPTH=2 (depth 1 is stock)"
+    { [ -z "$LORA_FP32" ] || [ "$LORA_FP32" = 0 ]; } || die "LORA_FP32=1 needs LOOP_DEPTH=2 (depth 1 is stock)"
+    { [ -z "${TF_DS_LORA_DECODE_BF16:-}" ] || [ "${TF_DS_LORA_DECODE_BF16:-}" = 0 ]; } || die "TF_DS_LORA_DECODE_BF16=1 needs LOOP_DEPTH=2 (depth 1 is stock)"
   fi
   PROMPT_DISK_GIB=${PROMPT_DISK_GIB:-0}
   [ -n "${PROMPT_DISK_DIR:-}" ] && eval "PROMPT_DISK_DIR=\"$PROMPT_DISK_DIR\""
