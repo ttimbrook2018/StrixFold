@@ -408,7 +408,9 @@ pub fn promptAdd(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scra
     const e: usize = ex.count;
     const slots = sc.slots;
     if (r < exact_rows or r > sc.rows) return error.NotAPromptChunk;
-    if (k.pf) |*pf| if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| return promptPf(pf, s, plan);
+    // the fused prompt experts (pf) have no `add` in their ABI: take them only when there is nothing to add;
+    // otherwise the generic path below adds it in the down-combine (the loop's shared expert).
+    if (k.pf) |*pf| if (add == 0) if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| return promptPf(pf, s, plan);
     if (slots > 32 or i % 128 != 0 or d % 128 != 0) return error.UnsupportedShape;
     const cgu = try config(d, i, true);
     const cd = try config(i, d, false);
