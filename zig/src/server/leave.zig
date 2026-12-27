@@ -10,7 +10,6 @@ pub fn leave(code: u8) noreturn {
 }
 
 /// Ends a server with replies still open, without freeing what they read.
-/// A raw-exit engine must not run libc finalizers while its worker threads may still be active.
 pub fn exitWithOpenConnections(code: u8, raw_exit: bool) noreturn {
     if (raw_exit) leave(code);
     std.process.exit(code);

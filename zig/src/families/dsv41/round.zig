@@ -812,9 +812,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         if (need_iq) try tri_norm.rowmmWts(es.t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, c.index_heads);
         try rd.cjoin.?.record(side);
     }
-    // q_proj with kv (rot_q): q's RMSNorm writes wq_b's (and the indexer wq_b's) rotated rows and the window KV into
-    // the ring in one launch. The base wq_b's epilogue applies q's RoPE, but a LoRA layer must add its delta before
-    // RoPE (prefill does the same), so it leaves the epilogue's rope off and rotates q after loopWqB.
+    // q_proj with kv (rot_q): q's RMSNorm writes wq_b's rotated rows and window KV; LoRA rotates q after loopWqB.
     const lora_wq_b = if (lora) |l| (l.wq_b.a != 0 or l.fused.wq_b.a != 0) else false;
     {
         var rot: [2]tri_norm.Rot = undefined;
@@ -957,9 +955,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const uw = lay.groups * lay.wo_a[0].n;
     var col: usize = 0;
     var off: usize = 0;
-    // a dense wo_b (weights.Linear.dense) reads u as it is: wo_a's epilogue rotates no rows for it. An EXL3 wo_b
-    // reads pre-rotated rows from rd.xb: wo_a's epilogue rotates only the base's output there, so a wo_a LoRA layer
-    // skips that fold and rotates the completed u rows (base + delta) into xb after loopWoA, as prefill's wo_b does.
+    // a dense wo_b (weights.Linear.dense) reads u as it is: wo_a's epilogue rotates no rows for it.
     const dense_wo_b = lay.wo_b.dense != 0;
     const lora_wo_a = if (lora) |l| (l.wo_a_a != 0 or l.fused.wo_a_a != 0) else false;
     const split_wo_b = lora_wo_a and !dense_wo_b and two2d(e) == null;
@@ -986,16 +982,13 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     if (lora) |l| if (l.wo_b.a != 0 or l.fused.wo_b.a != 0) try prompt.loopWoB(e, ch, lx, l, rd.u, uw, rd.attnOut(e), c.hidden, R);
     // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert (all three projections fit).
-    // A LoRA visit reads the loop's dedicated striped shared views (l.sh_gate/up/down), not lay.experts.shared_*.
     const sg = if (lora) |l| linearBytes(l.sh_gate) else if (lay.shared) |sf| linearBytes(sf.w1) else lay.experts.shared_gate;
     const su = if (lora) |l| linearBytes(l.sh_up) else if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
     const sd = if (lora) |l| linearBytes(l.sh_down) else if (lay.shared) |sf| linearBytes(sf.w2) else lay.experts.shared_down;
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sg, su, sd }, prefetch_budget, true);
 }
 
-/// A compressed layer's kv source work: the compressor's latent (ratio 1: its RMSNorm; ratio 2: the pair's positional
-/// store, gather, softmax-weighted sum and RMSNorm) rotated and stored into the layer's FP4 caches, and the indexer's
-/// keys likewise; on e's stream (TF_DS_ATTN_SIDE: the attention side stream, with gz its own split-K partials).
+/// A compressed layer's kv source work: the compressor's latent (ratio 1: its RMSNorm
 fn compressKv(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, gz: u64, lay: weights.Layer, li: usize, rope: prompt.Rope) !void {
     const c = e.c;
     const t = e.t;
@@ -1038,14 +1031,12 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lo: ?*const lo
     const R = rd.r;
     const sl = e.slots();
     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
-    // a loop LoRA visit skips the table's shared slot (the shared expert runs separately with its LoRA); stock keeps
-    // the table's last entry (or the past-the-table id when the checkpoint stores the shared expert separately)
+    // a loop LoRA visit skips the table's shared slot ; stock keeps the table's last entry
     const shared_id = if (lo != null) ((lay.experts.count + 15) / 16) * 16 else lay.experts.count - @intFromBool(lay.shared == null);
     try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
     if (lo) |l| {
-        // the shared expert with its LoRA into the loop's sh_out; the routed combine adds it and skips the unrouted
-        // shared slot (store_y false).
+        // the shared expert with its LoRA into the loop's sh_out
         if (two2d(e) != null) return error.LoopNeedsTp2;
         const lp = loop orelse return error.NoLoop;
         const lx = loop_resident.CtxOf(lp);
@@ -1067,8 +1058,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lo: ?*const lo
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
     } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
-    // the prefetch behind the experts: the next visit's attention mix and input linears (an Engram layer: the first
-    // 4 MiB of its wkv), after the last layer the head
+    // the prefetch behind the experts: the next visit's attention mix and input linears , after the last layer the head
     if (next) |ni| {
         const nx = e.w.layers[ni];
         if (nx.engram_wkv) |ew| {
@@ -1278,8 +1268,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
             const head: u8 = if (probe != null or two2d(e) != null) 0 else @intFromEnum(rd.head);
             // a candidate round's kernel launch carries `want`, so its captures are keyed by it too
             const want: u8 = if (head == @intFromEnum(HeadMode.candidates) or head == @intFromEnum(HeadMode.check_candidates)) rd.want else 0;
-            // the loop schedule (depth 2) changes only a stretch that schedules the recurrent core (the turn, pass 1,
-            // coda LoRA, LoopCD): prelude-only stretches (no core) share the stock round's graphs (key bit 7)
+            // the loop schedule (depth 2) changes only a stretch that schedules the recurrent core (the turn, pass 1
             const stretch_loops = if (loop) |lp| (li <= lp.core[0] and lp.core[1] <= end) else false;
             const mode: u8 = if (stretch_loops) 0x80 else 0;
             try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .head = head, .want = want, .mode = mode }, e, rd, ch, cs, rings, loop, &cy, li, end);
@@ -1323,8 +1312,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     // the visits: layers li .. end, or with the loop adapter (depth 2) its schedule over them (the core twice)
     var vit: ?loop_resident.VisitIter = if (loop) |lp| lp.visits(li, end) else null;
     var plain_l = li;
-    // the loop turn's pass 0 state for pass 1 (the turn and its pass 1 are in this stretch: Engram layers are never
-    // strictly inside the core, so a stretch cannot cut between them)
+    // the loop turn's pass 0 state for pass 1
     var anchor: struct { sh: prompt.Shared = .{}, kk: usize = 0, cand: bool = false, cblk: bool = false } = .{};
     var lx: loop_lora.Ctx = undefined;
     const cd_on = if (loop) |lp| lp.cdActive() else false;
@@ -1346,8 +1334,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             break :nx if (l + 1 < w.layers.len) l + 1 else null;
         };
         if (v.turn) {
-            // the loop turn: join the side work (it wrote post/comb/pre_out), post the pending gather, then pass 0
-            // stashes the streams, pre and the selection state; pass 1 takes them back and enters at the anchor
+            // the loop turn: join the side work (it wrote post/comb/pre_out), post the pending gather
             const lp = loop orelse return error.NoLoop;
             if (R > lp.anchor_rows) return error.LoopAnchorRows;
             try rd.joinSide(e);
@@ -1379,8 +1366,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
                     .r5a => {
                         const ew = lp.entry orelse return error.NoLoopEntry;
                         try loop_ops.entry(&lp.k, e.s, lp.anchor_h, h, ew, lp.e_mid, lp.e_stat, spare, R, c.hc, d);
-                        // Entry has consumed the prelude anchor. Reuse anchor_h for LoopCD's reference:
-                        // h is pass 0's core output s0 here. Depth 2's `first` and `prev` are both s0.
+                        // Entry has consumed the prelude anchor.
                         if (cd_on) try gpu.copyD2DAsync(dd, e.s.handle, lp.anchor_h, h, hb);
                         std.mem.swap(u64, &h, &spare);
                     },
@@ -1391,8 +1377,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         if (cd_on and v.pass == 0) {
             const lp = loop orelse return error.NoLoop;
             if (l == lp.coda[0]) {
-                // Depth 2's LoopCD reference is pass 0's core output, saved at the pass-1 turn. Materialize pass 1's
-                // post-core streams, contrast them before coda layer 36, then let the coda mix the LoopCD result.
+                // Depth 2's LoopCD reference is pass 0's core output, saved at the pass-1 turn.
                 try rd.joinSide(e);
                 if (pending_fold) |pf| {
                     if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {

@@ -81,8 +81,7 @@ pub const Blas = struct {
         try b.check(b.api.cublasSgemm_v2(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, @intCast(k), x, @intCast(k), &zero, out, @intCast(n)));
     }
 
-    /// torch.matmul of x [rows, k] fp32 and w [k, n] fp32 (both row-major, no transpose): out [rows, n] fp32, row
-    /// stride n: column-major C^T = W^T x^T through cublasSgemm_v2 transa N, transb N (the loop entry's GEMM).
+    /// torch.matmul of x [rows, k] fp32 and w [k, n] fp32 (both row-major, no transpose): out [rows, n] fp32
     pub fn xTimesW(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize) Error!void {
         const one: f32 = 1;
         const zero: f32 = 0;

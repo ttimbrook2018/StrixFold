@@ -127,4 +127,5 @@ test {
     refAll(blas);
     _ = @import("png_test.zig");
     _ = @import("picture_test.zig");
+    _ = @import("loop_resident_test.zig");
 }

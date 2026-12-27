@@ -79,9 +79,7 @@ pub const Driver = struct {
     pub fn openPath(path: []const u8) Error!Driver {
         var lib = std.DynLib.open(path) catch return error.DriverUnavailable;
         errdefer lib.close();
-        // libamdhip64 registers atexit handlers inside the library. A plain dlclose (std.DynLib.close) unmaps it and
-        // the process later jumps into unmapped memory at exit unless another loaded object (hipBLAS) kept the runtime
-        // resident. Mark the object NODELETE so Driver.close can release its reference without unloading the runtime.
+        // libamdhip64 registers atexit handlers inside the library.
         if (builtin.os.tag == .linux and builtin.link_libc) {
             const path_c = std.posix.toPosixPath(path) catch return error.DriverUnavailable;
             const pin = std.c.dlopen(&path_c, std.c.RTLD{ .LAZY = true, .NODELETE = true }) orelse return error.DriverUnavailable;

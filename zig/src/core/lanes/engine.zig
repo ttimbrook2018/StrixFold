@@ -229,8 +229,7 @@ pub const Engine = struct {
         var group: u8 = 0;
         for (order) |i| {
             const s = live[i];
-            // a shared round runs one loop schedule for every stream in it: keep one loop group per round (a stream's
-            // policy: loop on/off, from think state under think_only), so a mixed batch is served in two rounds
+            // A shared round runs one loop schedule per stream: one loop group per round; mixed batches get two rounds.
             if (chosen.items.len == 0) group = s.loopGroup() else if (s.loopGroup() != group) continue;
             const need: u64 = if (s.drafts) @min(@min(e.cfg.base_width, e.cfg.batch_rows), 1 + s.force.items.len) else 1;
             if (chosen.items.len == e.cfg.batch_streams or (chosen.items.len > 0 and rows + need > e.cfg.batch_rows)) break;

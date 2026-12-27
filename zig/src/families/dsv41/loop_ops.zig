@@ -6,8 +6,7 @@ const lr = @import("loop_reference.zig");
 pub const lora_rank = 16;
 pub const entry_rank = 128;
 pub const max_entry_d = 5120;
-/// Columns of lora_a's output a workgroup computes: the grid's z dimension splits C (16 or 32) into 8 or 16 tiles,
-/// filling the CUs at decode's small row counts with the same per-column reduction order.
+/// Columns of lora_a's output a workgroup computes: the grid's z dimension splits C (16 or 32) into 8 or 16 tiles
 pub const lora_a_cols = 2;
 /// Rows of lora_b a workgroup tiles while reading B once per output column (bit-exact per-row FMA order).
 pub const lora_b_rows = 8;
@@ -24,8 +23,7 @@ pub fn packedHalfBf16(t: u64, half: u1) u64 {
 
 pub const XKind = enum(i32) { bf16 = 0, f32 = 1 };
 pub const OutKind = enum(i32) { bf16 = 0, f32 = 1, local_bf16 = 2 };
-/// A LoRA operand's layout: f32 A [k, c] / B [r, n] (the reference upload), or the fused path's transposed bf16
-/// A^T [c, k] / pre-scaled B^T [n, r] (the same buffers hipBLAS reads: one upload serves both paths).
+/// A LoRA operand's layout: f32 A [k, c] / B [r, n] (the reference upload), or the fused path's transposed bf16 A^T [c
 pub const WKind = enum(i32) { f32 = 0, bf16_t = 1, f32_t = 2 };
 
 /// Field-for-field parameter lists of loop.hip's extern "C" kernels (u64: a device address).

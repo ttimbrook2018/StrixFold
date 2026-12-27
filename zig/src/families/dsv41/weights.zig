@@ -62,8 +62,7 @@ pub const Experts = struct {
     shared_gate: [2]u64 = .{ 0, 0 }, // the shared expert's gate trellis: its first byte and length (the paced L2 prefetch)
     shared_up: [2]u64 = .{ 0, 0 }, // its up and down trellises the same way (the served "moe" fork reads all three)
     shared_down: [2]u64 = .{ 0, 0 },
-    /// True when each expert's gate/up/down trellises were repacked in-memory at load time from [kt, nt, w16] to
-    /// [nt / 8, kt, 8, w16] strips (contiguous 128-column strips in k order; 100% bit-exact).
+    /// True when each expert's gate/up/down trellises were repacked in-memory at load time from [kt, nt
     strips: bool = false,
     shared_k2: [3]u32 = .{ 0, 0, 0 }, // the shared expert's gate/up/down K2 when it lives in the routed table
 };

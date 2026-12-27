@@ -2,6 +2,7 @@ const std = @import("std");
 const core = @import("core");
 const st = core.safetensors;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const adapter_json = @import("loop_adapter_json.zig");
 
 pub const reference = @import("loop_reference.zig");
 pub const Round = reference.Round;
@@ -111,8 +112,8 @@ pub const Meta = struct {
         const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return error.LoopJson;
         if (value != .object) return error.LoopJson;
         const obj = value.object;
-        if (!std.mem.eql(u8, try jsonString(obj, "format"), format)) return error.LoopFormat;
-        const core_range = try jsonU32s(arena, obj.get("core") orelse return error.LoopJson);
+        if (!std.mem.eql(u8, try adapter_json.jsonString(obj, "format"), format)) return error.LoopFormat;
+        const core_range = try adapter_json.jsonU32s(arena, obj.get("core") orelse return error.LoopJson);
         if (core_range.len != 2) return error.LoopJson;
         const round_name = if (obj.get("lora_round")) |v| switch (v) {
             .string => |s| s,
@@ -128,19 +129,19 @@ pub const Meta = struct {
         if (adapters != .object) return error.LoopJson;
         return .{
             .core = .{ core_range[0], core_range[1] },
-            .coda = try jsonU32s(arena, obj.get("coda") orelse return error.LoopJson),
-            .passes = try jsonU32(obj, "passes"),
-            .entry_rank = try jsonU32(obj, "entry_rank"),
-            .hidden = try jsonU32(obj, "hidden"),
-            .hc = try jsonU32(obj, "hc_mult"),
-            .lora_rank = try jsonU32(obj, "lora_rank"),
-            .scale = @floatCast(try jsonNumber(obj, "lora_scale")),
+            .coda = try adapter_json.jsonU32s(arena, obj.get("coda") orelse return error.LoopJson),
+            .passes = try adapter_json.jsonU32(obj, "passes"),
+            .entry_rank = try adapter_json.jsonU32(obj, "entry_rank"),
+            .hidden = try adapter_json.jsonU32(obj, "hidden"),
+            .hc = try adapter_json.jsonU32(obj, "hc_mult"),
+            .lora_rank = try adapter_json.jsonU32(obj, "lora_rank"),
+            .scale = @floatCast(try adapter_json.jsonNumber(obj, "lora_scale")),
             .round = round,
             .control = if (obj.get("control")) |v| switch (v) {
                 .bool => |b| b,
                 else => return error.LoopJson,
             } else false,
-            .entry_sha = try jsonSha(obj, "entry_sha256"),
+            .entry_sha = try adapter_json.jsonSha(obj, "entry_sha256"),
             .core_part = try parsePart(arena, adapters.object, "core"),
             .coda_part = try parsePart(arena, adapters.object, "coda"),
         };
@@ -189,82 +190,12 @@ fn parsePart(arena: std.mem.Allocator, adapters: std.json.ObjectMap, name: []con
         out.* = if (item == .string) item.string else return error.LoopJson;
     }
     return .{
-        .layers = try jsonU32s(arena, obj.get("layers") orelse return error.LoopJson),
-        .sha = try jsonSha(obj, "adapter_sha256"),
+        .layers = try adapter_json.jsonU32s(arena, obj.get("layers") orelse return error.LoopJson),
+        .sha = try adapter_json.jsonSha(obj, "adapter_sha256"),
         .targets = targets,
     };
 }
 
-fn jsonString(obj: std.json.ObjectMap, key: []const u8) ![]const u8 {
-    const value = obj.get(key) orelse return error.LoopJson;
-    return if (value == .string) value.string else error.LoopJson;
-}
-
-fn jsonU32(obj: std.json.ObjectMap, key: []const u8) !u32 {
-    return jsonU32Value(obj.get(key) orelse return error.LoopJson);
-}
-
-fn jsonU32Value(value: std.json.Value) !u32 {
-    return switch (value) {
-        .integer => |v| std.math.cast(u32, v) orelse error.LoopJson,
-        else => error.LoopJson,
-    };
-}
-
-fn jsonNumber(obj: std.json.ObjectMap, key: []const u8) !f64 {
-    return switch (obj.get(key) orelse return error.LoopJson) {
-        .float => |v| v,
-        .integer => |v| @floatFromInt(v),
-        else => error.LoopJson,
-    };
-}
-
-fn jsonU32s(arena: std.mem.Allocator, value: std.json.Value) ![]const u32 {
-    if (value != .array) return error.LoopJson;
-    const out = try arena.alloc(u32, value.array.items.len);
-    for (value.array.items, out) |item, *dst| dst.* = try jsonU32Value(item);
-    return out;
-}
-
-fn jsonSha(obj: std.json.ObjectMap, key: []const u8) ![]const u8 {
-    const value = try jsonString(obj, key);
-    if (!isSha(value)) return error.LoopSha;
-    return value;
-}
-
-fn isSha(value: []const u8) bool {
-    if (value.len != 64) return false;
-    for (value) |c| {
-        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
-    }
-    return true;
-}
-
-fn checkUniqueTopKeys(arena: std.mem.Allocator, bytes: []const u8) !void {
-    var scanner = std.json.Scanner.initCompleteInput(arena, bytes);
-    defer scanner.deinit();
-    var seen = std.StringHashMap(void).init(arena);
-    defer seen.deinit();
-    var depth: usize = 0;
-    while (true) {
-        const token = scanner.nextAlloc(arena, .alloc_if_needed) catch return error.LoopJson;
-        switch (token) {
-            .object_begin, .array_begin => depth += 1,
-            .object_end, .array_end => {
-                if (depth == 0) return error.LoopJson;
-                depth -= 1;
-            },
-            .string, .allocated_string => |text| {
-                if (depth == 1 and scanner.string_is_object_key) {
-                    const found = try seen.getOrPut(text);
-                    if (found.found_existing) return error.LoopDuplicateJson;
-                }
-            },
-            .end_of_document => break,
-            else => {},
-        }
-    }
-}
 
 fn readPath(io: std.Io, arena: std.mem.Allocator, dir: []const u8, sub: []const u8, limit: usize) ![]u8 {
     const path = try std.fs.path.join(arena, &.{ dir, sub });
@@ -350,7 +281,7 @@ pub const HostAdapter = struct {
             error.FileNotFound => return error.LoopNoAdapter,
             else => return err,
         };
-        checkUniqueTopKeys(arena, self.json) catch |err| switch (err) {
+        adapter_json.checkUniqueTopKeys(arena, self.json) catch |err| switch (err) {
             error.LoopDuplicateJson => return error.LoopJson,
             else => return err,
         };
@@ -423,7 +354,7 @@ pub const HostAdapter = struct {
             error.FileNotFound => return error.LoopIncompleteAdapter,
             else => return err,
         };
-        checkUniqueTopKeys(arena, config) catch |err| switch (err) {
+        adapter_json.checkUniqueTopKeys(arena, config) catch |err| switch (err) {
             error.LoopDuplicateJson => return error.LoopJson,
             else => return err,
         };
@@ -490,7 +421,7 @@ const FileKind = enum { entry, adapter };
 fn checkExactNames(file: *const st.File, expected: []const []const u8, kind: FileKind, arena: std.mem.Allocator) !void {
     const header_len = file.data - 8;
     const header = file.map.memory[8..][0..header_len];
-    checkUniqueTopKeys(arena, header) catch |err| switch (err) {
+    adapter_json.checkUniqueTopKeys(arena, header) catch |err| switch (err) {
         error.LoopDuplicateJson => return error.LoopDuplicateTensor,
         else => return err,
     };
@@ -570,12 +501,12 @@ fn checkAdapterConfig(arena: std.mem.Allocator, bytes: []const u8, part: *const 
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return error.LoopJson;
     if (value != .object) return error.LoopJson;
     const obj = value.object;
-    const layers = try jsonU32s(arena, obj.get("adapter_layers") orelse return error.LoopJson);
+    const layers = try adapter_json.jsonU32s(arena, obj.get("adapter_layers") orelse return error.LoopJson);
     if (!std.mem.eql(u32, layers, part.layers)) return error.LoopCoreShape;
     if (obj.get("rank")) |rank_value| {
-        if (try jsonU32Value(rank_value) != d.lora_rank) return error.LoopShape;
+        if (try adapter_json.jsonU32Value(rank_value) != d.lora_rank) return error.LoopShape;
     }
-    const groups = if (obj.get("wo_a_groups")) |groups_value| try jsonU32Value(groups_value) else 8;
+    const groups = if (obj.get("wo_a_groups")) |groups_value| try adapter_json.jsonU32Value(groups_value) else 8;
     if (groups != d.o_groups) return error.LoopShape;
     if (obj.get("adapter_sha256")) |sha_value| {
         const sha = if (sha_value == .string) sha_value.string else return error.LoopJson;

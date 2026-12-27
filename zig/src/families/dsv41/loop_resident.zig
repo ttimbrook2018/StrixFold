@@ -22,8 +22,6 @@ pub const Ctx = loop_lora.Ctx;
 
 /// R5-A's trained core. LOOP_ZERO uses the same schedule without adapter weights.
 pub const default_core = [2]u32{ 24, 36 };
-/// Row-streams per tile of the hipBLAS entry path's normalized/delta scratch (a multiple of hc = 4).
-pub const entry_tile_rows = 2048;
 
 pub fn dimsOf(c: *const Config) Dims {
     return .{
@@ -42,8 +40,7 @@ pub fn dimsOf(c: *const Config) Dims {
     };
 }
 
-/// The core must start at an indexer source and leave every stateful source, the replay cut, Engram, and all DSpark
-/// taps outside the recurrent half. Otherwise pass 1 could not reproduce the stock schedule's state.
+/// The core must start at an indexer source and leave every stateful source, the replay cut, Engram
 pub fn validateCoreShape(c: *const Config, cr: [2]u32) !void {
     const cs = cr[0];
     const ce = cr[1];
@@ -56,186 +53,18 @@ pub fn validateCoreShape(c: *const Config, cr: [2]u32) !void {
     for (c.dspark_taps.slice()) |x| if (x < ce) return error.LoopCoreShape;
 }
 
-pub const Entry = loop_ops.EntryW;
-
-/// The two arena regions' layout (bytes; every piece 256-aligned). `region` is the pass rings, loop-turn anchor, and
-/// (r5a) scratch. `slot_rings` is one stream's share of the pass rings, for snapshot accounting.
-pub const Plan = struct {
-    layer: usize = 0,
-    entry: usize = 0,
-    bf16: usize = 0, // a layer's fused BF16 operands (Plan.weights includes lora_layers * bf16 when fused)
-    weights: usize = 0,
-    shared: usize = 0,
-    rings: usize = 0,
-    slot_rings: usize = 0,
-    anchor_h: usize = 0,
-    anchor_pre: usize = 0,
-    pending: usize = 0,
-    scratch: usize = 0,
-    region: usize = 0,
-
-    pub fn total(p: Plan) usize {
-        return p.weights + p.shared + p.region;
-    }
-
-    pub fn required(p: Plan, base_and_workspace: usize, slots: usize) !usize {
-        if (slots == 0) return error.BadLoopSlots;
-        const persistent = try std.math.add(usize, base_and_workspace, p.weights);
-        const resident = try std.math.add(usize, persistent, p.shared);
-        return std.math.add(usize, resident, p.region);
-    }
-};
-
-const Carve = struct {
-    base: u64 = 0,
-    at: usize = 0,
-
-    fn take(c: *Carve, bytes: usize) u64 {
-        const p = c.base + c.at;
-        c.at = std.mem.alignForward(usize, c.at + bytes, 256);
-        return p;
-    }
-};
-
-const LayerAt = struct {
-    in_a: u64,
-    wq_a_b: u64,
-    wkv_b: u64,
-    wq_b_a: u64,
-    wq_b_b: u64,
-    wo_a_a: u64,
-    wo_a_b: u64,
-    wo_b_a: u64,
-    wo_b_b: u64,
-    sh_a: u64,
-    w1_b: u64,
-    w3_b: u64,
-    w2_a: u64,
-    w2_b: u64,
-};
-
-fn layerLayout(c: *Carve, d: Dims, world: usize) LayerAt {
-    const r = d.lora_rank;
-    const gl = d.o_groups / world;
-    const il = d.inter / world;
-    return .{
-        .in_a = c.take(d.dim * 2 * r * 4),
-        .wq_a_b = c.take(r * d.q_rank * 4),
-        .wkv_b = c.take(r * d.head_dim * 4),
-        .wq_b_a = c.take(d.q_rank * r * 4),
-        .wq_b_b = c.take(r * d.heads / world * d.head_dim * 4),
-        .wo_a_a = c.take(gl * d.groupIn() * r * 4),
-        .wo_a_b = c.take(gl * r * d.o_rank * 4),
-        .wo_b_a = c.take(gl * d.o_rank * r * 4),
-        .wo_b_b = c.take(r * d.dim * 4),
-        .sh_a = c.take(d.dim * 2 * r * 4),
-        .w1_b = c.take(r * il * 4),
-        .w3_b = c.take(r * il * 4),
-        .w2_a = c.take(il * r * 4),
-        .w2_b = c.take(r * d.dim * 4),
-    };
-}
-
-fn entryLayout(c: *Carve, d: Dims) Entry {
-    return .{
-        .gs = c.take(d.hc * d.dim * 4),
-        .gm = c.take(d.hc * d.dim * 4),
-        .a = c.take(2 * d.dim * d.entry_rank * 4),
-        .b = c.take(d.entry_rank * d.dim * 4),
-    };
-}
-
-const RegionAt = struct {
-    rings: u64,
-    anchor_h: u64,
-    anchor_pre: u64,
-    pending_gm: u64 = 0,
-    pending_post: u64 = 0,
-    pending_comb: u64 = 0,
-    t: u64 = 0,
-    sh_g: u64 = 0,
-    sh_u: u64 = 0,
-    sh_hh: u64 = 0,
-    sh_out: u64 = 0,
-    e_mid: u64 = 0,
-    e_stat: u64 = 0,
-    sh_tmp_g: u64 = 0,
-    sh_tmp_u: u64 = 0,
-    sh_cnt_g: u64 = 0,
-    sh_cnt_u: u64 = 0,
-    sh_cnt_d: u64 = 0,
-    entry_x: u64 = 0,
-    scratch_from: usize = 0,
-};
-
-fn regionLayout(c: *Carve, mode: Mode, d: Dims, world: usize, core_len: usize, streams: usize, ring_bytes: usize, rows_: usize) RegionAt {
-    const ring = std.mem.alignForward(usize, streams * ring_bytes, 256);
-    var out: RegionAt = .{
-        .rings = c.take(core_len * ring),
-        .anchor_h = c.take(rows_ * d.hc * d.dim * 2),
-        .anchor_pre = c.take(rows_ * d.hc * 4),
-    };
-    if (mode == .zero) {
-        out.pending_gm = c.take(rows_ * world * d.dim * 4);
-        out.pending_post = c.take(rows_ * d.hc * 4);
-        out.pending_comb = c.take(rows_ * d.hc * d.hc * 4);
-    }
-    out.scratch_from = c.at;
-    if (mode != .r5a) return out;
-    const il = d.inter / world;
-    out.t = c.take(@max(d.o_groups / world, 2) * rows_ * d.lora_rank * 4);
-    out.sh_g = c.take(rows_ * il * 2);
-    out.sh_u = c.take(rows_ * il * 2);
-    out.sh_hh = c.take(rows_ * il * 2);
-    out.sh_out = c.take(rows_ * d.dim * 4);
-    out.e_mid = c.take(rows_ * d.hc * d.entry_rank * 4);
-    out.e_stat = c.take(rows_ * d.hc * 4 * 4);
-    out.sh_tmp_g = c.take(rows_ * il * 4);
-    out.sh_tmp_u = c.take(rows_ * il * 4);
-    // the shared expert's split-K counters: two grouped slots (as prompt.Chunk.init's counter table), int32 [8 N/128]
-    out.sh_cnt_g = c.take(2 * 8 * (il / 128) * 4);
-    out.sh_cnt_u = c.take(2 * 8 * (il / 128) * 4);
-    out.sh_cnt_d = c.take(2 * 8 * (d.dim / 128) * 4);
-    // the hipBLAS entry path's tile scratch [entry_tile_rows, 2D] fp32 (reused for the delta [tile, D])
-    out.entry_x = c.take(entry_tile_rows * 2 * d.dim * 4);
-    return out;
-}
-
-pub fn plan(mode: Mode, d: Dims, world: usize, core: [2]u32, coda: [2]u32, streams: usize, ring_bytes: usize, anchor_rows: usize, shared_bytes: usize, fused: bool) Plan {
-    var p: Plan = .{};
-    if (mode == .stock) return p;
-    var lc: Carve = .{};
-    _ = layerLayout(&lc, d, world);
-    p.layer = lc.at;
-    var ec: Carve = .{};
-    _ = entryLayout(&ec, d);
-    p.entry = ec.at;
-    var bc: Carve = .{};
-    _ = layerLayoutBf16(&bc, d, world);
-    p.bf16 = bc.at;
-    const core_len = core[1] - core[0];
-    const lora_layers = core_len + (coda[1] - coda[0]);
-    if (mode == .r5a) {
-        // fused uploads both fp32 decode operands and transposed bf16 prompt GEMM operands.
-        p.weights = lora_layers * p.layer + p.entry + (if (fused) lora_layers * p.bf16 else 0);
-        p.shared = shared_bytes;
-    }
-    var rc: Carve = .{};
-    const at = regionLayout(&rc, mode, d, world, core_len, streams, ring_bytes, anchor_rows);
-    p.rings = @intCast(at.anchor_h - at.rings);
-    p.slot_rings = core_len * ring_bytes;
-    p.anchor_h = @intCast(at.anchor_pre - at.anchor_h);
-    const pending_from = if (mode == .zero) @as(usize, @intCast(at.pending_gm)) else at.scratch_from;
-    p.anchor_pre = pending_from - @as(usize, @intCast(at.anchor_pre));
-    if (mode == .zero) {
-        p.pending = @as(usize, @intCast(at.pending_post)) - @as(usize, @intCast(at.pending_gm));
-        p.pending += @as(usize, @intCast(at.pending_comb)) - @as(usize, @intCast(at.pending_post));
-        p.pending += at.scratch_from - @as(usize, @intCast(at.pending_comb));
-    }
-    p.region = rc.at;
-    p.scratch = rc.at - at.scratch_from;
-    return p;
-}
+const loop_plan = @import("loop_plan.zig");
+pub const Entry = loop_plan.Entry;
+pub const Plan = loop_plan.Plan;
+const Carve = loop_plan.Carve;
+const LayerAt = loop_plan.LayerAt;
+const layerLayout = loop_plan.layerLayout;
+const entryLayout = loop_plan.entryLayout;
+const regionLayout = loop_plan.regionLayout;
+const LayerAtBf16 = loop_plan.LayerAtBf16;
+const layerLayoutBf16 = loop_plan.layerLayoutBf16;
+pub const plan = loop_plan.plan;
+pub const entry_tile_rows = loop_plan.entry_tile_rows;
 
 pub const Shape = struct {
     rank: usize,
@@ -304,9 +133,7 @@ pub const Loop = struct {
         return l.pass_rings[li - l.core[0]];
     }
 
-    /// LoopCD-Hidden is a depth-2 coda input transform for the trained R5-A schedule. `first` and `prev`
-    /// coincide at depth 2. The `.zero` schedule is the stock-identity gate: its pass-0 and pass-1 SWA state
-    /// need not match at a replay cut, so applying LoopCD there would not be an identity.
+    /// LoopCD-Hidden is a depth-2 coda input transform for the trained R5-A schedule.
     pub fn cdActive(l: *const Loop) bool {
         return l.mode == .r5a and l.cd_omega != 0;
     }
@@ -326,7 +153,6 @@ fn putF32(d: *const gpu.Driver, dst: u64, values: []const f32) !void {
 }
 
 /// [A1 | A2] [k, 2r] from two A [k, r] matrices, the packed lora_a layout of in_a and sh_a.
-/// A [k, r] f32 row-major -> coalesced f32 A^T [r, k] (out[j * k + i] = a[i * r + j], loop.lora_a a_kind = f32_t).
 fn transposeF32(a: []const f32, k: usize, r: usize, out: []f32) void {
     for (0..k) |i| {
         for (0..r) |j| {
@@ -402,8 +228,7 @@ fn sharedBytes(layers: []const weights.Layer, cr: [2]u32, coda: [2]u32) !usize {
     return total;
 }
 
-/// weights.Experts' shared trellises are raw [K/16, N/16, w16] tile order; exl3_linear needs strips. Repack each into
-/// the loop's dedicated shared block (the reference's sharedViews).
+/// weights.Experts' shared trellises are raw [K/16, N/16, w16] tile order; exl3_linear needs strips.
 fn sharedViews(gpa: std.mem.Allocator, dev: Device, sc: *Carve, ex: *const weights.Experts, d: Dims, world: usize) ![3]weights.Linear {
     if (ex.count == 0 or ex.dims != d.dim or ex.width != d.inter / world or ex.down_k != d.inter / world or ex.down_n != d.dim) return error.LoopSharedExpert;
     const e: usize = ex.count - 1;
@@ -430,46 +255,6 @@ fn sharedViews(gpa: std.mem.Allocator, dev: Device, sc: *Carve, ex: *const weigh
     return out;
 }
 
-const LayerAtBf16 = struct {
-    in_a: u64,
-    wq_a_b: u64,
-    wkv_b: u64,
-    wq_b_a: u64,
-    wq_b_b: u64,
-    wo_a_a: u64,
-    wo_a_b: u64,
-    wo_b_a: u64,
-    wo_b_b: u64,
-    sh_a: u64,
-    w1_b: u64,
-    w3_b: u64,
-    w2_a: u64,
-    w2_b: u64,
-};
-
-/// One layer's fused BF16 operands: transposed A^T (n x k) and pre-scaled B^T (n x r) bf16 (2 bytes an element).
-fn layerLayoutBf16(c: *Carve, d: Dims, world: usize) LayerAtBf16 {
-    const r = d.lora_rank;
-    const gl = d.o_groups / world;
-    const il = d.inter / world;
-    return .{
-        .in_a = c.take(d.dim * 2 * r * 2),
-        .wq_a_b = c.take(d.q_rank * r * 2),
-        .wkv_b = c.take(d.head_dim * r * 2),
-        .wq_b_a = c.take(r * d.q_rank * 2),
-        .wq_b_b = c.take(d.heads / world * d.head_dim * r * 2),
-        .wo_a_a = c.take(gl * r * d.groupIn() * 2),
-        .wo_a_b = c.take(gl * d.o_rank * r * 2),
-        .wo_b_a = c.take(r * gl * d.o_rank * 2),
-        .wo_b_b = c.take(d.dim * r * 2),
-        .sh_a = c.take(d.dim * 2 * r * 2),
-        .w1_b = c.take(il * r * 2),
-        .w3_b = c.take(il * r * 2),
-        .w2_a = c.take(r * il * 2),
-        .w2_b = c.take(d.dim * r * 2),
-    };
-}
-
 fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: ?LayerAt, fat: ?LayerAtBf16, sc: *Carve, li: usize, sh: Shape, lay: ?*const weights.Layer, d: Dims) !Layer {
     var s: [sites.len]Slice = undefined;
     var n: usize = 0;
@@ -487,8 +272,7 @@ fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: ?
     const packed_a = try gpa.alloc(f32, d.dim * 2 * r);
     defer gpa.free(packed_a);
     if (at) |a| {
-        // the fp32 operands (decode and LORA_FP32=1): A stored transposed as [C, K] (f32_t) for coalesced 256-thread
-        // loads in loop.lora_a with exact bit-for-bit fp32 arithmetic; B stays [R, N] (coalesced across N).
+        // the fp32 operands (decode and LORA_FP32=1): A stored transposed as [C
         const tbuf = try gpa.alloc(f32, @max(2 * r * d.dim, r * @max(d.groupIn(), d.inter / sh.world)));
         defer gpa.free(tbuf);
         packPair(S.of(&s, .wq_a).a, S.of(&s, .wkv).a, packed_a, d.dim, r);
@@ -518,9 +302,7 @@ fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: ?
     }
     var fused: loop_lora.Fused = .{};
     if (fat) |fb| {
-        // the fused BF16 operands (prompt hipBLAS GEMMs and decode's bf16_t loop kernels): the GEMM's w is the
-        // transposed operand -- A^T [n_cols, k] bf16 (unscaled) and the pre-scaled B^T [n, rank] bf16 (scale folded
-        // in fp32 before RNE; 2.0 is exact).
+        // the fused BF16 operands (prompt GEMMs, decode bf16_t loop kernels): the GEMM's w is the transposed operand.
         const buf = try gpa.alloc(u16, @max(2 * r * d.dim, r * (d.heads / sh.world) * d.head_dim));
         defer gpa.free(buf);
         const scale = d.lora_scale;
@@ -589,8 +371,7 @@ fn uploadLayer(gpa: std.mem.Allocator, dev: Device, h: *const HostAdapter, at: ?
     };
 }
 
-/// Load this rank's adapter slices, zero the pass rings, and carve the loop-turn workspace. `host` is required for
-/// `.r5a` and ignored for `.zero`. The caller owns `dev.arena`; `pass_rings` is gpa-owned.
+/// Load this rank's adapter slices, zero the pass rings, and carve the loop-turn workspace.
 pub fn upload(gpa: std.mem.Allocator, mode: Mode, host: ?*const HostAdapter, d: Dims, dev: Device, sh: Shape) !Loop {
     if (mode == .stock) return error.LoopStock;
     if (mode == .r5a and host == null) return error.LoopNeedsAdapter;
@@ -704,8 +485,7 @@ pub const Visit = struct {
     turn: bool,
 };
 
-/// The reference schedule: the prelude, the core on pass 0, the core on pass 1 (its own window rings and, for r5a,
-/// its LoRA), then the coda (r5a's coda LoRA). A stretch must not start strictly inside the core.
+/// The reference schedule: the prelude, the core on pass 0, the core on pass 1 (its own window rings and, for r5a
 pub const VisitIter = struct {
     mode: Mode,
     core: [2]u32,
@@ -778,98 +558,4 @@ pub fn stateKey(base: u64, l: *const Loop, rank: u32, world: u32) !StateKey {
         .rank = rank,
         .world = world,
     };
-}
-
-test "dims come from the served config and the R5-A core is the one the cache layout supports" {
-    const config = @import("config.zig");
-    var why: config.Why = .{};
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const c = try config.parse(arena.allocator(), config.test_config, &why);
-    const d = dimsOf(&c);
-    try std.testing.expectEqual(@as(usize, 5120), d.dim);
-    try std.testing.expectEqual(@as(usize, 8), d.o_groups);
-    try std.testing.expectEqual(@as(usize, 2304), d.inter);
-    try validateCoreShape(&c, default_core);
-    try std.testing.expectError(error.LoopCoreShape, validateCoreShape(&c, .{ 20, 36 }));
-    try std.testing.expectError(error.LoopCoreShape, validateCoreShape(&c, .{ 25, 36 }));
-    try std.testing.expectError(error.LoopCoreShape, validateCoreShape(&c, .{ 24, 38 }));
-}
-
-test "memory arithmetic matches the reference layout" {
-    const d: Dims = .{};
-    const ring: usize = (128 + 16) * 512 * 2;
-    try std.testing.expectEqual(@as(usize, 147456), ring);
-    const p4 = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, false);
-    try std.testing.expectEqual(@as(usize, 1_251_328 * 4), p4.layer);
-    try std.testing.expectEqual(@as(usize, 8_028_160), p4.entry);
-    try std.testing.expectEqual(@as(usize, 88_113_152), p4.weights);
-    try std.testing.expectEqual(@as(usize, 7_077_888), p4.rings);
-    try std.testing.expectEqual(@as(usize, 12 * ring), p4.slot_rings);
-    try std.testing.expectEqual(@as(usize, 83_886_080), p4.anchor_h);
-    try std.testing.expectEqual(@as(usize, 32_768), p4.anchor_pre);
-    try std.testing.expectEqual(@as(usize, 524_288 + 14_155_776 + 41_943_040 + 4_325_376 + 18_874_368 + 4_096 + 83_886_080), p4.scratch);
-    try std.testing.expectEqual(@as(usize, 0), p4.pending);
-    try std.testing.expectEqual(@as(usize, 342_822_912), p4.total());
-    const p1 = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 1, ring, 2048, 0, false);
-    try std.testing.expectEqual(@as(usize, 1_769_472), p1.rings);
-    try std.testing.expectEqual(@as(usize, 337_514_496), p1.total());
-    const z = plan(.zero, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, false);
-    try std.testing.expectEqual(@as(usize, 0), z.weights);
-    try std.testing.expectEqual(@as(usize, 84_049_920), z.pending);
-    try std.testing.expectEqual(@as(usize, 175_046_656), z.total());
-    try std.testing.expectEqual(@as(usize, 0), plan(.stock, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, false).total());
-    // fused: fp32 layer operands + entry + 16 layers of transposed bf16 operands (decode keeps fp32 for quality)
-    const pf = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, true);
-    try std.testing.expectEqual(@as(usize, 2_502_656), pf.bf16);
-    try std.testing.expectEqual(@as(usize, 88_113_152 + 16 * 2_502_656), pf.weights);
-    try std.testing.expectEqual(@as(usize, 382_865_408), pf.total());
-}
-
-test "admission adds weights and the whole region once, and rejects zero slots" {
-    const d: Dims = .{};
-    const p = plan(.r5a, d, 2, default_core, .{ 36, 40 }, 4, (128 + 16) * 512 * 2, 2048, 0, false);
-    try std.testing.expectEqual(p.total() + 1000, try p.required(1000, 4));
-    try std.testing.expectError(error.BadLoopSlots, p.required(1000, 0));
-}
-
-test "state keys bind base, adapter, depth, rank and world" {
-    const d: Dims = .{};
-    const p = plan(.zero, d, 2, default_core, .{ 36, 40 }, 1, 147456, 2048, 0, false);
-    var l: Loop = .{ .mode = .zero, .core = default_core, .coda = .{ 36, 40 }, .scale = 0, .digest = 0, .plan = p, .k = undefined };
-    const k0 = try stateKey(0x1234, &l, 0, 2);
-    try std.testing.expect(StateKey.matches(k0, try stateKey(0x1234, &l, 0, 2)));
-    try std.testing.expect(!StateKey.matches(k0, try stateKey(0x1235, &l, 0, 2)));
-    try std.testing.expect(!StateKey.matches(k0, try stateKey(0x1234, &l, 1, 2)));
-    l.mode = .r5a;
-    l.digest = 0x800350a07d95a7b1;
-    const k1 = try stateKey(0x1234, &l, 0, 2);
-    try std.testing.expectEqual(@as(u8, 2), k1.depth);
-    try std.testing.expectEqual(@as(u64, 0x800350a07d95a7b1), k1.adapter);
-    try std.testing.expectError(error.LoopNeedsTp2, stateKey(0x1234, &l, 2, 2));
-}
-
-test "the loop visit schedule: prelude, core pass 0, core pass 1, coda" {
-    var ls: [loop_adapter.host.max_layers]?Layer = @splat(null);
-    for (24..40) |i| ls[i] = std.mem.zeroes(Layer);
-    var it = visitsOf(.r5a, .{ 24, 36 }, &ls, 0, 40);
-    var n: usize = 0;
-    var lora: usize = 0;
-    var turns: usize = 0;
-    while (it.next()) |v| : (n += 1) {
-        const want_layer: usize = if (n < 36) n else if (n < 48) n - 36 + 24 else n - 48 + 36;
-        try std.testing.expectEqual(want_layer, @as(usize, v.layer));
-        try std.testing.expectEqual(@as(u1, if (n >= 36 and n < 48) 1 else 0), v.pass);
-        const want_lora = (v.pass == 1 and v.layer >= 24 and v.layer < 36) or (v.pass == 0 and v.layer >= 36);
-        try std.testing.expectEqual(want_lora, v.lora != null);
-        if (v.lora != null) lora += 1;
-        if (v.turn) turns += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 52), n);
-    try std.testing.expectEqual(@as(usize, 16), lora);
-    try std.testing.expectEqual(@as(usize, 2), turns);
-    it = visitsOf(.zero, .{ 24, 36 }, &ls, 0, 40);
-    n = 0;
-    while (it.next()) |v| : (n += 1) try std.testing.expect(v.lora == null);
-    try std.testing.expectEqual(@as(usize, 52), n);
 }

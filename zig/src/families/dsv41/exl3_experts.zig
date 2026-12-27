@@ -408,8 +408,7 @@ pub fn promptAdd(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scra
     const e: usize = ex.count;
     const slots = sc.slots;
     if (r < exact_rows or r > sc.rows) return error.NotAPromptChunk;
-    // the fused prompt experts (pf) have no `add` in their ABI: take them only when there is nothing to add;
-    // otherwise the generic path below adds it in the down-combine (the loop's shared expert).
+    // the fused prompt experts (pf) have no `add` in their ABI: take them only when there is nothing to add
     if (k.pf) |*pf| if (add == 0) if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| return promptPf(pf, s, plan);
     if (slots > 32 or i % 128 != 0 or d % 128 != 0) return error.UnsupportedShape;
     const cgu = try config(d, i, true);
@@ -597,9 +596,7 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeS
     for (&ls, fs) |*l, f| try gpu.launch.launch(f, l.cfg, s, &l.args);
 }
 
-/// `decode` with the combine's `add` (fp32 [R, D], 0 none) and `store_y`: the loop adapter's LoRA visits route with
-/// shared_id past the table and pass add = the shared expert's output and store_y = false (an unrouted slot adds zero).
-/// Stock (add 0, store_y true) takes decode's fused pair when available; otherwise decodeLaunchesOpts' three launches.
+/// `decode` with the combine's `add` (fp32 [R, D]
 pub fn decodeOpts(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64, store_y: bool) !void {
     const r_fused = range(@min(ex.k2_gu[0], ex.k2_d[0]), @max(ex.k2_gu[1], ex.k2_d[1]));
     if (sc.fused_ctl != 0) if (k.cp_fused[r_fused]) |kf| {

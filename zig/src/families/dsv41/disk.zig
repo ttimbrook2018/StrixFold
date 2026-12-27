@@ -192,9 +192,7 @@ pub const Disk = struct {
             d.chain.clearRetainingCapacity();
             return;
         };
-        // Both modes are domain-separated from the untagged key: a pre-upgrade state (saved under the
-        // untagged h0) matches neither, so no request resumes it after the upgrade. The disk twin of
-        // keptModeRefusal.
+        // Both modes are domain-separated from the untagged key: pre-upgrade states match neither, so nothing resumes.
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         h.update(&d.h0);
         h.update(if (loop) "loop" else "stock");

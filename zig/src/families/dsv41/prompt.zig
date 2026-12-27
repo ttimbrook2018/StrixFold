@@ -215,8 +215,7 @@ pub fn overlap(sp: Span, start: usize, n: usize) ?[2]usize {
     return if (lo < hi) .{ lo - start, hi - start } else null;
 }
 
-/// When the loop path is active (r5a), Chunk.init also sizes ws.w/ws.h for the experts-table shared expert's k2
-/// when the kit has no exl3.gemm for it (loopSharedTotal calls exl3_prefill.matmul on the shared views).
+/// When the loop path is active (r5a)
 pub var loop_r5a = false;
 pub var grouped_slot: usize = 0;
 pub var grouped_pdl = true;
@@ -487,9 +486,7 @@ pub const Chunk = struct {
         ch.pick_vl = if (scratch) |o| o.pick_vl else try a.take(cap * sl * 4);
         ch.wts_vl = if (scratch) |o| o.wts_vl else try a.take(cap * sl * 4);
         ch.pm = if (in_place_hip) 0 else try a.take(cap * d * 4);
-        // the loop's MoE (r5a) compacts the routed slots into pick_r/wts_r even when the checkpoint keeps its
-        // shared expert in the experts table (lay.shared == null: no dense/edited down, so the loop above
-        // allocated nothing)
+        // the loop's MoE (r5a) compacts routed slots into pick_r/wts_r even when the checkpoint has a shared expert.
         if (loop_r5a and ch.pick_r == 0) {
             ch.pick_r = try a.take(cap * (sl - 1) * 4);
             ch.wts_r = try a.take(cap * (sl - 1) * 4);
@@ -639,8 +636,7 @@ pub const Chunk = struct {
                 wo_k += wo.k;
             };
             max_xk = @max(max_xk, wo_k);
-            // the loop's shared views (loopSharedTotal) run the experts-table shared expert through exl3_prefill.matmul:
-            // its k2 can be one the kit has no exl3.gemm for (4 / 6), so the unpack workspace must be there too
+            // the loop's shared views (loopSharedTotal) run the experts-table shared expert via exl3_prefill.matmul.
             if (loop_r5a and lay.shared == null) {
                 const xp = &lay.experts;
                 for (xp.shared_k2) |k2| {
@@ -1347,8 +1343,7 @@ pub fn loopAttnIn(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, 
     if (lx.fused) {
         const f = &l.fused;
         if (rows >= loop_lora.fused_min_rows) {
-            // fused BF16 (prompt chunks): t [rows, 2r] bf16 = x @ in_a^T ([2r, D]); qa += t[:, 0:r] @ wq_a_b^T ;
-            // ykv += t[:, r:2r] @ wkv_b^T (HIP hipBLAS only; non-HIP falls through to the loop kernels)
+            // fused BF16 : t [rows, 2r] bf16 = x @ in_a^T ; qa += t[:, 0:r] @ wq_a_b^T ; ykv += t[:, r:2r] @ wkv_b^T
             if (comptime gpu.backend == .hip) {
                 try e.blas.gemmBf16OutBf16(f.in_a, x, ldx, lx.t, 2 * r, rows, c.hidden, 2 * r, false);
                 try e.blas.gemmBf16OutBf16(f.wq_a_b, loop_ops.packedHalfBf16(lx.t, 0), 2 * r, qa, ld_qa, rows, r, c.q_lora, true);
@@ -1415,8 +1410,7 @@ pub fn loopWoA(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: 
     try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = l.wo_a_b, .n = o_rank, .scale = lx.scale, .out = u, .ldo = uw, .out_kind = .bf16, .rows = rows, .groups = groups, .t_gstride = rows * r, .b_gstride = r * o_rank, .o_gstride = o_rank });
 }
 
-/// wo_b's delta of u (bf16 [rows, uw]) added to this rank's fp32 row-split partial `out` [rows, D]. The following
-/// ffnMixes' gather sums the ranks' partials with their own comb weights.
+/// wo_b's delta of u (bf16 [rows, uw]) added to this rank's fp32 row-split partial `out` [rows, D].
 pub fn loopWoB(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, u: u64, uw: usize, out: u64, d: usize, rows: usize) !void {
     _ = ch;
     const r = loop_ops.lora_rank;
@@ -1697,8 +1691,7 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     return ffnMixesWorld(e, ch, li, e.world);
 }
 
-/// ffnMixes with an explicit gather width: a loop row-parallel projection reduces its base and local deltas into
-/// ch.ga itself and leaves one fp32 partial (world 1), so the posted mixes sum that one rather than TP partials.
+/// Layer `li`'s FFN mixes: hc_pre_pf with gathered attention partials posted into the streams; x the MoE's input rows.
 pub fn ffnMixesWorld(e: *const Engine, ch: *Chunk, li: usize, world: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
@@ -1820,9 +1813,7 @@ pub fn compactSlots(e: *const Engine, pick: u64, wts: u64, pick_r: u64, wts_r: u
     try e.ops.copyRows(e.s, wts, slots * 4, wts_r, (slots - 1) * 4, (slots - 1) * 4, rows);
 }
 
-/// A LoRA visit's MoE: route with the shared slot out of range, compute the shared expert's narrowed row-parallel
-/// contribution separately, then add it on rank 0 inside the routed down-combine. The following gather sums rank 0's
-/// routed+shared partial with rank 1's routed partial, so the shared contribution appears exactly once.
+/// A LoRA visit's MoE: route with the shared slot out of range
 fn moeLo(e: *const Engine, ch: *Chunk, li: usize, l: *const loop_lora.Layer, lx: *const loop_lora.Ctx) !void {
     const lay = e.w.layers[li];
     const c = e.c;
@@ -1846,8 +1837,7 @@ fn moeLo(e: *const Engine, ch: *Chunk, li: usize, l: *const loop_lora.Layer, lx:
     ch.route_in = if (n <= tri.decode_rows) ch.gl else ch.logits;
     ch.route_kc = kc;
     try routeSpans(e, ch, lay, shared_id, sl, kc);
-    // The routed table holds no out-of-range shared slot: compact the routed slots alone for the prompt/decode experts
-    // (the shared expert is computed separately below; its slot id 400 would make the expert kernels read past E).
+    // The routed table holds no out-of-range shared slot: compact the routed slots alone; shared expert is separate.
     try compactSlots(e, ch.pick, ch.wts, ch.pick_r, ch.wts_r, sl, n);
     const rslots = c.top_k;
     var xs = ch.xs;
@@ -1865,9 +1855,7 @@ fn moeLo(e: *const Engine, ch: *Chunk, li: usize, l: *const loop_lora.Layer, lx:
     if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
 }
 
-/// The loop's shared-expert views through exl3_linear's GEMV path (rot_many + glinear) on m <= 128 rows: the loop
-/// carries the split-K counters for its dedicated shared views (they are not in Chunk.init's table), and the rotated
-/// rows and partials use the chunk's grouped scratch slot.
+/// The loop's shared-expert views through exl3_linear's GEMV path (rot_many + glinear) on m <= 128 rows.
 fn loopGemm(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType, ctrs: []const u64) !void {
     if (m == 0 or m > 128 or ls.len > 4) return error.NotADecodeWindow;
     var calls: [4]exl3_linear.Call = undefined;
@@ -1884,11 +1872,7 @@ fn loopGemm(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Li
     try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, z0, pdl, true);
 }
 
-/// The shared expert with its LoRA, this rank's fp32 row-split partial (Kalibrated's loopShared): gate/up, SwiGLU,
-/// down and w2's delta, with gate/up kept fp32 (stock's activation precision; no bf16 intermediate or toF32 copies).
-/// Decode windows (< fused_min_rows) use exl3_linear's GEMV path with the loop's counters; prompt rows keep
-/// exl3_prefill.matmul, whose k2 4/6 exl3.gemm kernels decode the trellis inside the GEMM. The routed down-combine
-/// adds this partial on both ranks; the following gather sums the row-split partials.
+/// The shared expert with its LoRA, this rank's fp32 row-split partial (Kalibrated's loopShared): gate/up, SwiGLU
 pub fn loopSharedTotal(e: *const Engine, ch: *const Chunk, x: u64, n: usize, l: *const loop_lora.Layer, lx: *const loop_lora.Ctx) !u64 {
     const c = e.c;
     const d = c.hidden;

@@ -178,9 +178,7 @@ pub const Spec = struct {
     structure: ?Structure = null, // the grammar every reply token keeps to (a backend's draws enforce it)
 };
 
-/// Recurrent-depth loop policy per request (TF_DS_LOOP_MODE): `always` loops whenever the model has a loop
-/// schedule; `off` never; `think_only` loops only while the think block is open (stock T=1 elsewhere, and after
-/// the close marker).
+/// Recurrent-depth loop policy per request (TF_DS_LOOP_MODE): `always` loops whenever the model has a loop schedule
 pub const LoopPolicy = enum(u8) { always = 0, off = 1, think_only = 2 };
 
 pub const Stream = struct {

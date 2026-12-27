@@ -743,15 +743,13 @@ const Refusal = enum {
     }
 };
 
-/// A kept state's mode: a loop-capable model resumes only a state saved by the same mode (a stock state lacks pass-1
-/// rings for a looped request; a looped state's coda and drafter rings are not stock's).
+/// A kept state's mode: a loop-capable model resumes only a state saved by the same mode .
 fn keptModeRefusal(loop_capable: bool, want_pass1: bool, sn: *const Snap) ?Refusal {
     if (!loop_capable or sn.has_pass1 == want_pass1) return null;
     return if (want_pass1) .stock_state else .loop_state;
 }
 
-/// Whether a cut-in must wait for the paused pass because its kept state cannot be resumed. A mode mismatch is not a
-/// lost state: the cut-in runs from 0 without aborting.
+/// Whether a cut-in must wait for the paused pass because its kept state cannot be resumed.
 fn cutInAbort(refusing: ?Refusal, held: bool) bool {
     const r = refusing orelse return false;
     return held and r != .stock_state and r != .loop_state;
@@ -1427,8 +1425,7 @@ pub const Lanes = struct {
         }
         // TF_DS_HEAD_ARGMAX: greedy -> half argmaxes, sampled -> half top candidates; rank 1 follows the frame.
         const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
-        // the round's recurrent-depth loop schedule: a shared round holds one loop group (engine.takeTurns), so the
-        // first stream's policy decides it (think_only: loop while its think block is open; stock T=1 elsewhere)
+        // the round's recurrent-depth loop schedule: a shared round holds one loop group (engine.takeTurns)
         const loop_on = windows[0].stream.wantsLoop();
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
@@ -1808,8 +1805,7 @@ pub const Lanes = struct {
             self.sendDrop(sn.id) catch {};
             return err;
         };
-        // sf-disk: a prompt state goes to disk too, never failing this keep; a reply's does not (the chain is a pass's).
-        // On a loop-capable model a stock snapshot has no pass-1 rings, so only looped states go to the shared disk tier.
+        // sf-disk: a prompt state goes to disk too, never failing this keep
         if (!reply) if (self.passDisk()) |d| if (s.wantsLoop() or self.m.loop_resident == null) self.diskSave(d, sn, l.slot, at) catch |err| {
             if (broken(err)) ended(err) else d.line("event=save result=failed reason={s} tokens={d}", .{ @errorName(err), at });
         };

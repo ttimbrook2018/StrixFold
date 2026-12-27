@@ -67,8 +67,7 @@ pub const Kernels = struct {
     gemm_batch: [17][2]?gpu.Function = @splat(@splat(null)),
     /// Optional TF_DS_GEMM_BM override: 0 = force bm 128, 1 = force bm 256, null = gemmTile heuristic.
     bm_override: ?usize = null,
-    /// The loop's shared-expert GEMMs for k2 4/6 (registered separately so stock's matmul keeps its unpack path and
-    /// stays bit-identical to the previous deployment); only matmulShared reads them.
+    /// The loop's shared-expert GEMMs for k2 4/6 ; only matmulShared reads them.
     shared_gemm: [17][2]?gpu.Function = @splat(@splat(null)),
     /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
     kit_owned: bool = false,
@@ -295,9 +294,7 @@ fn gemmFn(stream: gpu.Stream, l: weights.Linear, xh: u64, out: u64, out_type: tr
     try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((l.n / 128) * ((m + bm - 1) / bm)) }, .block = .{ .x = 256 } }, stream, &args);
 }
 
-/// matmul for the loop's shared-expert views: prefers the kit's shared_gemm (k2 4/6) and otherwise falls back to
-/// gemm or unpack + the Triton _gemm exactly as matmul does. Stock's matmul does not see shared_gemm, so its path
-/// and bit-identity stay as deployed.
+/// matmul for the loop's shared-expert views: prefers the kit's shared_gemm (k2 4/6), else falls back as matmul does.
 pub fn matmulShared(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x: u64, x_dtype: DType, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize, m: usize) !void {
     try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
     const tile = gemmTile(l.n, m);

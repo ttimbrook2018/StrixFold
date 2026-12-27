@@ -70,9 +70,7 @@ const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
 
-/// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 fill_chunk's read-ahead plan;
-/// 3 pass draft keys; 5 a pass may pause; 6 fill_begin's pictures; 7 fill_resume; 8 verify's head mode; 9 its want;
-/// 10 the loop schedule (verify's loop_on, fill_chunk's loop) and fill_begin's loop mode (the disk key).
+/// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 fill_chunk's read-ahead plan
 pub const frame_protocol = 10;
 
 /// The prompt chunk buffers' rows: one of `prefill_chunk`, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
@@ -348,9 +346,7 @@ pub const Model = struct {
     clk_rounds: u64 = 0,
     t_forward: u64 = 0,
     t_absorb: u64 = 0,
-    // the loop configuration (loop_adapter.zig): depth 1 is stock and adds nothing to the plan; depth 2's identity
-    // carries its mode, adapter digest and LoopCD settings so both ranks and sf-disk's namespace agree. The
-    // admitted host adapter stays mapped until the resident upload; loop_k is HIP's kit entry points.
+    // the loop configuration (loop_adapter.zig): depth 1 is stock and adds nothing to the plan
     loop: loop_adapter.Options = .{},
     loop_host: ?loop_adapter.HostAdapter = null,
     loop_resident: ?loop_resident.Loop = null,
@@ -374,8 +370,7 @@ pub const Model = struct {
         if (o.modalities == .text_image and !gpu.features.vision) return error.VisionUnsupported;
         if (o.image_rows < image_rows_min or o.image_rows > image_rows_max) return error.BadImageTokens;
         const t_all = std.Io.Timestamp.now(io, .awake);
-        // the loop configuration, before any model/adapter allocation: depth 1 stays the stock path; a valid
-        // depth 2 is admitted only as far as its identity here, and is refused until the recurrent path lands
+        // the loop configuration, before any model/adapter allocation: depth 1 stays the stock path
         const loop_cfg = o.loop orelse try loop_adapter.Options.fromEnv();
         const env_world = if (std.c.getenv("TF_TP_WORLD")) |v| std.mem.span(v) else null;
         try loop_adapter.validateTopology(loop_cfg, o.rank, o.world, env_world);
@@ -493,7 +488,6 @@ pub const Model = struct {
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
         // Validate the recurrent core and open/verify the adapter before allocating model buffers.
-        // depends on it. The digest, not the export path, is what peers and sf-disk compare.
         const loop_dims = loop_resident.dimsOf(c);
         if (loop_mode == .zero) try loop_resident.validateCoreShape(c, loop_resident.default_core);
         if (loop_mode == .r5a) {
@@ -1145,9 +1139,7 @@ pub const Model = struct {
         return m.eh != null and m.eh.?.ahead_start == start and m.eh.?.ahead_n == n;
     }
 
-    /// A kept prompt state's own bytes (the prompt cache's snapshots; the compressed plane stays in the stream's
-    /// extent): one slot's window ring of every layer, the loop's pass rings, and positional stores of every
-    /// ratio-2 layer.
+    /// A kept prompt state's own bytes (the prompt cache's snapshots
     pub fn snapBytes(m: *const Model) usize {
         const pb = prompt.raw_rows * m.eng.c.head_dim * 4;
         var n: usize = m.rings.len * m.eng.ringBytes();
@@ -1294,9 +1286,7 @@ pub const Model = struct {
         if (n == 0 or n > m.prefill_chunk or seq.len != start + n) return error.BadChunk;
         try m.coll.configureProducerPoll(n);
         const do_loop = m.loop_resident != null and loop_on;
-        // Encoder-only chunks (all rows precede the replay cut) exit at c.layers / 2 before core[0] = 24, so they
-        // execute zero looped layers and take stock's zipped fillSplit / fillWhole path directly. Even chunks crossing
-        // the replay cut run identical zipped prelude layers 0..cut before switching hs[1] to the loop visit schedule.
+        // Encoder-only chunks (all rows precede the replay cut) exit at c.layers / 2 before core[0] = 24
         const core_after_cut = if (m.loop_resident) |lp| lp.core[0] >= m.eng.c.layers / 2 else true;
         const reaches_loop = do_loop and (replay < start + n or !core_after_cut);
         if (m.split_min > 0) {
@@ -1468,14 +1458,10 @@ pub const Model = struct {
         return true;
     }
 
-    /// A loop turn's host state: pass 0 stashes the shared selection state and (zero mode) the pending MoE post;
-    /// pass 1 restores them.
+    /// A loop turn's host state: pass 0 stashes the shared selection state and (zero mode) the pending MoE post
     const LoopAnchor = struct { sh: prompt.Shared = .{}, pending: bool = false };
 
-    /// The hipBLAS entry path for a loop turn: per tile of entry_tile_rows row-streams, entry_prep writes the
-    /// normalized [ns | na] fp32 rows, Sgemm [tile, 2D] @ A -> mid [tile, 128], Sgemm mid @ B -> delta [tile, D], then
-    /// entry_apply writes the bf16 output. The fp32 entry weights, normalized rows and stat arithmetic match
-    /// loop_ops.entry; the GEMMs' reduction order is hipBLAS's.
+    /// The hipBLAS entry path for a loop turn: per tile of entry_tile_rows row-streams
     fn entryBlas(m: *Model, lp: *loop_resident.Loop, ch: *prompt.Chunk, n: usize) !void {
         const e = &m.eng;
         const c = e.c;
@@ -1496,8 +1482,7 @@ pub const Model = struct {
         }
     }
 
-    /// The loop turn. Zero mode stashes/restores the anchor's pending MoE gather so pass 1 replays stock's fused path
-    /// bit-exactly. R5-A posts the prelude/pass-0 gathers first, then enters pass 1 from the posted anchor and pass 0.
+    /// The loop turn. Zero mode stashes/restores the anchor's pending MoE gather so pass 1 replays stock's fused path.
     fn loopTurn(m: *Model, lp: *loop_resident.Loop, ch: *prompt.Chunk, sh: *prompt.Shared, anchor: *LoopAnchor, pass_idx: u1) !void {
         const e = &m.eng;
         const c = e.c;
@@ -1543,15 +1528,12 @@ pub const Model = struct {
         }
         _ = lp.entry orelse return error.NoLoopEntry;
         try entryBlas(m, lp, ch, n);
-        // Entry has consumed the prelude anchor. Reuse anchor_h for LoopCD's reference: after pass 0,
-        // ch.h is s0 (the first recurrent state), not h0 (the prelude state). Depth 2's `first` and
-        // `prev` references are both s0.
+        // Entry has consumed the prelude anchor.
         if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
         std.mem.swap(u64, &ch.h, &ch.h_alt);
     }
 
-    /// A depth-2 prompt chunk: Kalibrated's visit schedule (prelude, core pass 0, the turn, core pass 1, coda) with
-    /// per-pass core SWA rings and the resident LoRA. Stock prefill stays in fillWhole untouched.
+    /// A depth-2 prompt chunk: Kalibrated's visit schedule (prelude, core pass 0, the turn, core pass 1
     fn fillLoopWhole(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
         const e = &m.eng;
         const c = e.c;
@@ -2132,11 +2114,7 @@ pub const Model = struct {
         return m.ch.head_g;
     }
 
-    /// One round over every stream's window (rows.windows, each with its stream's slot and extent), then each window
-    /// whose stream drafts has its rows' taps absorbed into its slot's drafter rings at its positions (the served
-    /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
-    /// overwrites them). absorb[i]: window i's stream drafts. `read`: the overlapped readback; `head`: round.HeadMode.
-    /// loop_on: the round's recurrent-depth loop schedule.
+    /// One round over every stream's window (rows.windows, each with its stream's slot and extent)
     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode, loop_on: bool) !void {
         const e = &m.eng;
         const R = rows.ids.len;
@@ -2515,8 +2493,7 @@ test "loop depth 1 keeps the stock plan and sf-disk identity; depth 2 names its 
     p.loop = .{ .depth = 2 };
     try std.testing.expectError(error.LoopNeedsAdapter, Model.planText(&r5a_buf, p));
     p.loop = .{ .depth = 1, .dir = "/exports/r5a-000300", .zero = true };
-    // sf-disk's namespace and chain seed: depth 1 is byte-identical to stock; the depth-2 modes differ from it and
-    // from each other, and each new token survives tokenization into plan.* lines
+    // sf-disk's namespace and chain seed: depth 1 is byte-identical to stock
     const a = std.testing.allocator;
     var parts: di.Parts = .{ .rank = 1, .world = 2, .deploy = "70cfb8c", .bundle = "c178a012", .kit_sha256 = "k", .hip_runtime = 1, .arch = "gfx1151", .plan = stock, .engram = "none", .token_map = "none", .ds_kit = "d", .window = 128, .snap_bytes = 1, .planes = "" };
     const id_stock = try di.identityText(a, parts);
