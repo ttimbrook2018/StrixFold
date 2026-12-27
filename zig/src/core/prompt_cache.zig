@@ -31,6 +31,8 @@ pub const Snapshots = struct {
         resumes: ?*const fn (ptr: *anyopaque, saved: Saved, len: u32) bool = null,
         /// Whether `saved` still holds its state: one that lost it leaves the store when find meets it (null: always).
         live: ?*const fn (ptr: *anyopaque, saved: Saved) bool = null,
+        /// Whether `saved` was kept by a looped request (true) or stock (false); null: mode-neutral (no mode filter).
+        mode: ?*const fn (ptr: *anyopaque, saved: Saved) ?bool = null,
         /// The storage a kept state holds: new storage up to `bytes`, or the spare storage it took (null: `bytes`).
         charged: ?*const fn (ptr: *anyopaque, saved: Saved) u64 = null,
         /// Free storage the family keeps for later saves, inside the budget (null: none).
@@ -143,6 +145,11 @@ pub const Store = struct {
 
     /// find for a prompt with pictures `spans`: a state resumes only when its seal holds the same whole digests.
     pub fn findSealed(s: *Store, prompt: []const u32, spans: []const KeySpan, starts: []const u32) ?*Entry {
+        return s.findSealedMode(prompt, spans, starts, null);
+    }
+
+    /// find for a prompt of a wanted mode (`true`: looped, `false`: stock, null: any): a state of another mode is skipped.
+    pub fn findSealedMode(s: *Store, prompt: []const u32, spans: []const KeySpan, starts: []const u32, want_mode: ?bool) ?*Entry {
         var best: ?*Entry = null;
         var i: usize = 0;
         while (i < s.entries.items.len) {
@@ -150,6 +157,7 @@ pub const Store = struct {
             i += 1;
             if (best != null and e.at <= best.?.at) continue;
             if (!s.holds(e, prompt, spans, starts)) continue;
+            if (!s.modeMatches(e, want_mode)) continue;
             switch (s.familyResumes(e, prompt.len)) {
                 .resumes => best = e,
                 .refused => {},
@@ -165,11 +173,24 @@ pub const Store = struct {
 
     /// Where findSealed would resume at most, without asking the family or changing the store (another thread's hint).
     pub fn peekSealed(s: *const Store, prompt: []const u32, spans: []const KeySpan, starts: []const u32) u32 {
+        return s.peekSealedMode(prompt, spans, starts, null);
+    }
+
+    /// peekSealed for a wanted mode: a state of another mode is not counted.
+    pub fn peekSealedMode(s: *const Store, prompt: []const u32, spans: []const KeySpan, starts: []const u32, want_mode: ?bool) u32 {
         var at: u32 = 0;
-        for (s.entries.items) |e| if (e.at > at and s.holds(e, prompt, spans, starts)) {
+        for (s.entries.items) |e| if (e.at > at and s.holds(e, prompt, spans, starts) and s.modeMatches(e, want_mode)) {
             at = e.at;
         };
         return at;
+    }
+
+    /// Whether `e` has the wanted mode; a family without the mode hook or a mode-neutral state matches any.
+    fn modeMatches(s: *const Store, e: *const Entry, want_mode: ?bool) bool {
+        const want = want_mode orelse return true;
+        const f = s.family.vtable.mode orelse return true;
+        const got = f(s.family.ptr, e.saved) orelse return true;
+        return got == want;
     }
 
     /// Whether `e` is a prefix of `prompt` it may resume, with the seal of `prompt`'s pictures (the family not asked).
@@ -206,7 +227,12 @@ pub const Store = struct {
 
     /// begin without the restore, for backends that restore inside their own prompt pass and then call `resumed`.
     pub fn lookup(s: *Store, a: Allocator, prompt: []const u32, spans: []const KeySpan, history_len: u32, shared: []const u32, starts: []const u32) !Lookup {
-        const e = s.recall(prompt, starts, s.findSealed(prompt, spans, starts));
+        return s.lookupMode(a, prompt, spans, history_len, shared, starts, null);
+    }
+
+    /// lookup for a prompt of a wanted mode (`true`: looped, `false`: stock, null: any).
+    pub fn lookupMode(s: *Store, a: Allocator, prompt: []const u32, spans: []const KeySpan, history_len: u32, shared: []const u32, starts: []const u32, want_mode: ?bool) !Lookup {
+        const e = s.recall(prompt, starts, s.findSealedMode(prompt, spans, starts, want_mode), want_mode);
         if (e == null) s.counts.misses += 1;
         const marks_ = try s.fitting(a, try s.marks(a, prompt, if (e) |x| x.at else 0, history_len, shared, starts, if (e) |x| x.last else &.{}));
         for (shared) |w| { // the shared cuts this pass keeps: their states serve other conversations too
@@ -315,7 +341,12 @@ pub const Store = struct {
 
     /// keep for a prompt with pictures `spans`: the state is sealed with the whole digests of those it holds.
     pub fn keepSealed(s: *Store, prompt: []const u32, spans: []const KeySpan, at: u32, owner: ?*anyopaque, starts: []const u32) bool {
-        return s.keepState(prompt, spans, at, owner, starts, false);
+        return s.keepSealedMode(prompt, spans, at, owner, starts, null);
+    }
+
+    /// keepSealed for the live state's mode: a state of another mode at the same prefix is kept beside it.
+    pub fn keepSealedMode(s: *Store, prompt: []const u32, spans: []const KeySpan, at: u32, owner: ?*anyopaque, starts: []const u32, want_mode: ?bool) bool {
+        return s.keepState(prompt, spans, at, owner, starts, false, want_mode);
     }
 
     /// keepSealed inside a reply, at the end of `key` (the prompt's ids and the reply's), every `step` rows.
@@ -328,16 +359,16 @@ pub const Store = struct {
             if (!e.reply or e.shared or e.at % grid == 0 or e.at + step >= key.len) continue;
             if (std.mem.eql(u32, e.tokens, key[0..e.tokens.len])) s.remove(i);
         }
-        return s.keepState(key, spans, @intCast(key.len), owner, starts, true);
+        return s.keepState(key, spans, @intCast(key.len), owner, starts, true, null);
     }
 
-    fn keepState(s: *Store, prompt: []const u32, spans: []const KeySpan, at: u32, owner: ?*anyopaque, starts: []const u32, reply: bool) bool {
+    fn keepState(s: *Store, prompt: []const u32, spans: []const KeySpan, at: u32, owner: ?*anyopaque, starts: []const u32, reply: bool, want_mode: ?bool) bool {
         const n = @as(usize, at) + s.rules.lookahead;
         if (at == 0 or n > prompt.len) return false;
         s.clock += 1;
         const seal = image_key.sealOf(spans, n);
         const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, sharedKey(prompt[0..n], seal)) != null;
-        for (s.entries.items) |e| if (e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n]) and std.mem.eql(u8, &e.seal, &seal)) {
+        for (s.entries.items) |e| if (e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n]) and std.mem.eql(u8, &e.seal, &seal) and s.modeMatches(e, want_mode)) {
             e.used = s.clock; // the same state again: no copy
             e.shared = e.shared or shared;
             e.reply = e.reply and reply;
@@ -410,7 +441,7 @@ pub const Store = struct {
     }
 
     /// A learned state on disk longer than `have`, read back as a shared entry; else `have` (none, or reading failed).
-    fn recall(s: *Store, prompt: []const u32, starts: []const u32, have: ?*Entry) ?*Entry {
+    fn recall(s: *Store, prompt: []const u32, starts: []const u32, have: ?*Entry, want_mode: ?bool) ?*Entry {
         const im = s.imprint orelse return have;
         const read = s.family.vtable.read orelse return have;
         const m = im.best(prompt, starts, s.rules.planned, if (have) |x| x.at else 0) orelse return have;
@@ -430,6 +461,7 @@ pub const Store = struct {
             s.unlearn(im, key);
             return s.drop(e, have, false);
         };
+        if (!s.modeMatches(e, want_mode)) return s.drop(e, have, true);
         im.touch(key);
         s.entries.append(s.gpa, e) catch return s.drop(e, have, true);
         s.held += bytes;

@@ -1,6 +1,7 @@
 //! DeepSeek-V4.1-Flash on CUDA in Zig, tensor parallel over two GB10s: the served Python family's kernels, host first.
 
 pub const Config = @import("config.zig").Config;
+pub const safetensors = @import("core").safetensors;
 pub const native = @import("native.zig");
 pub const rank_cache = @import("rank_cache.zig");
 pub const plan = @import("plan.zig");
@@ -52,6 +53,10 @@ pub const draft = @import("draft.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
 pub const sampling = @import("sampling.zig");
 pub const model = @import("model.zig");
+pub const loop_adapter = @import("loop_adapter.zig");
+pub const loop_lora = @import("loop_lora.zig");
+pub const loop_ops = @import("loop_ops.zig");
+pub const loop_resident = @import("loop_resident.zig");
 pub const lanes = @import("lanes.zig");
 pub const stop_marker = @import("stop_marker.zig");
 pub const pair_exit = @import("pair_exit.zig");
@@ -110,6 +115,10 @@ test {
     refAll(scheduler_costs);
     refAll(sampling);
     refAll(model);
+    refAll(loop_adapter);
+    refAll(loop_lora);
+    refAll(loop_ops);
+    refAll(loop_resident);
     refAll(lanes);
     refAll(stop_marker);
     refAll(pair_exit);

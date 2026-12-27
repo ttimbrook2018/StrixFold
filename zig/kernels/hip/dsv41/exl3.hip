@@ -1197,6 +1197,10 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
                                  reinterpret_cast<void*>(L.out), L.out_f32, L.o_stride, args.m, L.k, L.n,               \
                                  gbid - L.first_wg);                                                                    \
     }
+TF_DS_EXL3_GEMM(4, 128, 2)
+TF_DS_EXL3_GEMM(4, 256, 2)
+TF_DS_EXL3_GEMM(6, 128, 2)
+TF_DS_EXL3_GEMM(6, 256, 2)
 TF_DS_EXL3_GEMM(8, 128, 1)
 TF_DS_EXL3_GEMM(8, 256, 2)
 TF_DS_EXL3_GEMM(10, 128, 1)

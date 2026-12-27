@@ -2,6 +2,7 @@
 //! device-fault state. Named Driver, as the CUDA runtime's handle is, so the family's `d: *const Driver` is unchanged.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("abi.zig");
 
 pub const Error = error{
@@ -78,6 +79,14 @@ pub const Driver = struct {
     pub fn openPath(path: []const u8) Error!Driver {
         var lib = std.DynLib.open(path) catch return error.DriverUnavailable;
         errdefer lib.close();
+        // libamdhip64 registers atexit handlers inside the library. A plain dlclose (std.DynLib.close) unmaps it and
+        // the process later jumps into unmapped memory at exit unless another loaded object (hipBLAS) kept the runtime
+        // resident. Mark the object NODELETE so Driver.close can release its reference without unloading the runtime.
+        if (builtin.os.tag == .linux and builtin.link_libc) {
+            const path_c = std.posix.toPosixPath(path) catch return error.DriverUnavailable;
+            const pin = std.c.dlopen(&path_c, std.c.RTLD{ .LAZY = true, .NODELETE = true }) orelse return error.DriverUnavailable;
+            _ = std.c.dlclose(pin);
+        }
         const api = resolve(&lib) catch {
             std.log.err("{s} has no {s}", .{ path, last_missing });
             return error.MissingSymbol;

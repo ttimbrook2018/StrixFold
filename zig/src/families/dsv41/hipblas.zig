@@ -34,6 +34,7 @@ pub const Api = struct {
     hipblasSetAtomicsMode: *const fn (Handle, c_int) callconv(.c) S,
     hipblasSgemm: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const f32, CP, c_int, CP, c_int, *const f32, P, c_int) callconv(.c) S,
     hipblasGemmEx: *const fn (Handle, Op, Op, c_int, c_int, c_int, CP, CP, c_int, c_int, CP, c_int, c_int, CP, P, c_int, c_int, c_int, c_int) callconv(.c) S,
+    hipblasGemmStridedBatchedEx: *const fn (Handle, Op, Op, c_int, c_int, c_int, CP, CP, c_int, c_int, c_longlong, CP, c_int, c_int, c_longlong, CP, P, c_int, c_int, c_longlong, c_int, c_int, c_int) callconv(.c) S,
 };
 
 /// One handle bound to a stream, with torch's workspace size, no atomics, host scalars.
@@ -88,6 +89,15 @@ pub const Blas = struct {
         try check(b.api.hipblasSgemm(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), @intCast(k), @ptrFromInt(x), @intCast(k), &zero, @ptrFromInt(out), @intCast(n)), "hipblasSgemm");
     }
 
+    /// torch.matmul of x [rows, k] fp32 and w [k, n] fp32 (both row-major, no transpose): out [rows, n] fp32, row
+    /// stride n. Column-major C^T [n, rows] = W^T [n, k] * X^T [k, rows] through hipblasSgemm transa N, transb N (the
+    /// stored row-major w is W^T column-major with lda n, x is X^T with ldb k): entry_mid's [rs, 2D] @ A[2D, 128].
+    pub fn xTimesW(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize) Error!void {
+        const one: f32 = 1;
+        const zero: f32 = 0;
+        try check(b.api.hipblasSgemm(b.handle, .n, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), @intCast(n), @ptrFromInt(x), @intCast(k), &zero, @ptrFromInt(out), @intCast(n)), "hipblasSgemm");
+    }
+
     /// out [rows, n] fp32 (rows ldo apart) = x [rows, k] bf16 (rows ldx apart) . w^T, or out + that when `accumulate`
     /// (beta 1), w bf16 [n, k] (dense.zig's prompt chunks: a dense projection's rank slice): xwT's column-major call
     /// through GemmEx, bf16 inputs, fp32 output and compute.
@@ -96,6 +106,24 @@ pub const Blas = struct {
         const one: f32 = 1;
         const beta: f32 = if (accumulate) 1 else 0;
         try check(b.api.hipblasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), r_16bf, @intCast(k), @ptrFromInt(x), r_16bf, @intCast(ldx), &beta, @ptrFromInt(out), r_32f, @intCast(ldo), compute_32f, gemm_default), "hipblasGemmEx");
+    }
+
+    /// `gemmBf16` into a bf16 output: out [rows, n] bf16 (rows ldo apart) = x [rows, k] bf16 . w^T (w bf16 [n, k]), or
+    /// out + that when `accumulate` (beta 1, fp32 compute then rounded: the fused BF16 LoRA's B projections).
+    pub fn gemmBf16OutBf16(b: *const Blas, w: u64, x: u64, ldx: usize, out: u64, ldo: usize, rows: usize, k: usize, n: usize, accumulate: bool) Error!void {
+        const one: f32 = 1;
+        const beta: f32 = if (accumulate) 1 else 0;
+        try check(b.api.hipblasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), r_16bf, @intCast(k), @ptrFromInt(x), r_16bf, @intCast(ldx), &beta, @ptrFromInt(out), r_16bf, @intCast(ldo), compute_32f, gemm_default), "hipblasGemmEx");
+    }
+
+    /// `batch` GEMMs (bf16 in and out, fp32 compute): out_i [rows, n] bf16 (rows ldo apart, `stride_out` elements
+    /// apart) (+)= x_i [rows, k] bf16 (`ldx` row stride, `stride_x` elements apart) . w_i^T (each w_i bf16 [n, k],
+    /// `stride_w` elements apart): the fused BF16 LoRA's group-strided wo_a pairs, the groups' column blocks of one
+    /// matrix. beta 1 accumulates into the bf16 output.
+    pub fn gemmBf16StridedBatched(b: *const Blas, w: u64, stride_w: usize, x: u64, ldx: usize, stride_x: usize, out: u64, ldo: usize, stride_out: usize, rows: usize, k: usize, n: usize, batch: usize, accumulate: bool) Error!void {
+        const one: f32 = 1;
+        const beta: f32 = if (accumulate) 1 else 0;
+        try check(b.api.hipblasGemmStridedBatchedEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), r_16bf, @intCast(k), @intCast(stride_w), @ptrFromInt(x), r_16bf, @intCast(ldx), @intCast(stride_x), &beta, @ptrFromInt(out), r_16bf, @intCast(ldo), @intCast(stride_out), @intCast(batch), compute_32f, gemm_default), "hipblasGemmStridedBatchedEx");
     }
 
     /// torch.matmul of x [rows, k] fp32 and v [1, k] fp32 transposed (the DSpark confidence head): out [rows] fp32
@@ -110,7 +138,7 @@ pub const Blas = struct {
 extern fn tf_hipblas_abi_checked() c_int;
 
 test "hipBLAS prototypes and values agree with the installed headers" {
-    try std.testing.expectEqual(@as(c_int, 8), tf_hipblas_abi_checked());
+    try std.testing.expectEqual(@as(c_int, 9), tf_hipblas_abi_checked());
 }
 
 test {

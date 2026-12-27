@@ -36,6 +36,10 @@ SAME_FN(hipblasGemmEx, hipblasStatus_t (*)(hipblasHandle_t, hipblasOperation_t, 
                                            const void *, const void *, hipDataType, int, const void *, hipDataType, int,
                                            const void *, void *, hipDataType, int, hipblasComputeType_t,
                                            hipblasGemmAlgo_t));
+SAME_FN(hipblasGemmStridedBatchedEx, hipblasStatus_t (*)(hipblasHandle_t, hipblasOperation_t, hipblasOperation_t, int, int, int,
+                                           const void *, const void *, hipDataType, int, int64_t, const void *,
+                                           hipDataType, int, int64_t, const void *, void *, hipDataType, int, int64_t,
+                                           int, hipblasComputeType_t, hipblasGemmAlgo_t));
 
 /* Linked so the object is not dropped; the number of checked prototypes. */
-int tf_hipblas_abi_checked(void) { return 8; }
+int tf_hipblas_abi_checked(void) { return 9; }

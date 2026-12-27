@@ -74,6 +74,8 @@ test {
     _ = @import("native.zig");
     _ = @import("hipblas.zig");
     _ = @import("hip_load.zig");
+    _ = @import("loop_ops.zig");
+    _ = @import("loop_resident.zig");
     _ = @import("vision.zig");
     _ = @import("vit_hip.zig");
     _ = @import("encoder.zig");

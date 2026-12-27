@@ -123,11 +123,14 @@ pub const LaneHost = struct {
         fn kept(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
             const job: *Job = @ptrCast(@alignCast(ptr));
             job.reported(); // before a keep can evict the entry the pass restored
+            // States are tagged in the backend (lanes.Snap.has_pass1) with the mode that saved them: a looped request
+            // refuses a stock state's missing pass-1 rings, and a stock request refuses a looped state's looped coda
+            // and drafter rings, so each runs from 0 (or from a state of its own mode on disk) when its mode is absent.
             if (job.request.images.len > 0 and job.key == null) return; // keyed by tokens: an image's are its placeholder's
             const store = job.host.cache orelse return;
             job.host.cache_lock.lockUncancelable(job.host.io);
             defer job.host.cache_lock.unlock(job.host.io);
-            _ = store.keepSealed(job.ids(), job.spans, at, s, job.request.chunks);
+            _ = store.keepSealedMode(job.ids(), job.spans, at, s, job.request.chunks, requestPass1(job.request));
         }
 
         /// A round reached `at` inside the reply: the state there, under the prompt's ids and the reply's.
@@ -231,12 +234,22 @@ pub const LaneHost = struct {
         h.wake.signal(h.io);
     }
 
+    /// The prompt pass's mode from the request: true when it runs the loop schedule, false stock, null: no loop model.
+    fn requestPass1(r: *const Request) ?bool {
+        const think_open = r.think_open orelse (r.think_budget > 0 or (r.loop_guard and r.think_end != null) or (r.loop_policy == 2 and r.think_close.len > 0 and r.think_end != null));
+        return switch (r.loop_policy) {
+            1 => false,
+            2 => think_open,
+            else => true,
+        };
+    }
+
     /// The store's lookup for `job` (its marks and the entry its pass restores), under cache_lock.
     fn lookup(h: *LaneHost, store: *pc.Store, job: *const Job) !pc.Lookup {
         const r = job.request;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
-        return store.lookup(h.gpa, job.ids(), job.spans, r.history_len, r.shared_prefixes, r.chunks);
+        return store.lookupMode(h.gpa, job.ids(), job.spans, r.history_len, r.shared_prefixes, r.chunks, requestPass1(r));
     }
 
     /// Where the cache would resume `job` now: its encode skips the spans before it (a pass resuming earlier waits).
@@ -245,7 +258,7 @@ pub const LaneHost = struct {
         const key = job.key orelse return 0;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
-        return store.peekSealed(key, job.spans, job.request.chunks); // (this thread asks the family nothing: its calls send frames)
+        return store.peekSealedMode(key, job.spans, job.request.chunks, requestPass1(job.request)); // (the mode hook reads the state only)
     }
 
     /// The family's tower gate (Info.tower_slice_ns; 0: free), held only while a stream decodes (never idle, held).
@@ -531,13 +544,13 @@ pub const LaneHost = struct {
         const store = h.cache orelse return r.prompt.len;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
-        const e = store.findSealed(r.prompt, &.{}, r.chunks) orelse return r.prompt.len;
+        const e = store.findSealedMode(r.prompt, &.{}, r.chunks, requestPass1(r)) orelse return r.prompt.len;
         return r.prompt.len - e.at;
     }
 
     /// The prompt past the longest state `store` keeps that the request would resume.
     pub fn readSize(store: *const pc.Store, r: *const Request) usize {
-        return r.prompt.len - store.peekSealed(r.prompt, &.{}, r.chunks);
+        return r.prompt.len - store.peekSealedMode(r.prompt, &.{}, r.chunks, requestPass1(r));
     }
 
     /// An admitted job's stream and its prompt pass for budget_ns (a whole pass for a cut-in).
@@ -569,7 +582,13 @@ pub const LaneHost = struct {
             .think_budget = r.think_budget,
             .think_close = r.think_close,
             .think_end = if (r.think_end) |t| t else -1,
+            .think_open = r.think_open,
             .loop_guard = r.loop_guard,
+            .loop_policy = switch (r.loop_policy) {
+                1 => .off,
+                2 => .think_only,
+                else => .always,
+            },
             .chunks = r.chunks,
             .reuse = reuse,
             .images = r.images,

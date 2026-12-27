@@ -243,9 +243,43 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
             request.think_end = srv.think_close_end;
         }
     }
+    // the recurrent-depth loop policy (TF_DS_LOOP_MODE): resolved per request from its thinking/effort
+    request.loop_policy = resolveLoopPolicy(thinking, effort);
+    if (request.loop_policy == 2 and srv.think_close.len > 0) {
+        // think_only loops only while the think block is open: open and close-marker it even when the config has
+        // no thinking budget and loop guard is off (otherwise think_open starts false and T=2 silently becomes T=1)
+        request.think_close = srv.think_close;
+        request.think_end = srv.think_close_end;
+        request.think_open = true;
+    }
     // rendered and checked: what the request holds now is charged to the queue cap, which may refuse it (429)
     try queue_cap.charge(cx);
     return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .effort = effort, .sampled = sampling != null, .drafts = drafts, .stops = stops_opt, .preparing = preparing };
+}
+
+fn isHighEffort(effort: ?[]const u8) bool {
+    const e = effort orelse return false;
+    return std.mem.eql(u8, e, "high") or std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max");
+}
+
+fn isLowEffort(effort: ?[]const u8) bool {
+    const e = effort orelse return false;
+    return std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "medium");
+}
+
+/// The per-request loop policy (stream.LoopPolicy: 0 always, 1 off, 2 think_only) from TF_DS_LOOP_MODE:
+/// empty/always -> always; off -> off; think -> think_only when thinking, else off; effort_think -> think_only with
+/// thinking and a high effort (high/xhigh/max), else off; auto/effort -> always/off from thinking and effort.
+fn resolveLoopPolicy(thinking: bool, effort: ?[]const u8) u8 {
+    const raw = std.c.getenv("TF_DS_LOOP_MODE") orelse return 0;
+    const mode = std.mem.span(raw);
+    if (mode.len == 0 or std.mem.eql(u8, mode, "always")) return 0;
+    if (std.mem.eql(u8, mode, "off")) return 1;
+    if (std.mem.eql(u8, mode, "auto")) return if (!thinking or isLowEffort(effort)) 1 else 0;
+    if (std.mem.eql(u8, mode, "effort")) return if (thinking and isHighEffort(effort)) 0 else 1;
+    if (std.mem.eql(u8, mode, "think")) return if (!thinking or isLowEffort(effort)) 1 else 2;
+    if (std.mem.eql(u8, mode, "effort_think")) return if (thinking and isHighEffort(effort)) 2 else 1;
+    return 0;
 }
 
 /// A refusal made in the scratch arena, copied into the request's before that arena goes.

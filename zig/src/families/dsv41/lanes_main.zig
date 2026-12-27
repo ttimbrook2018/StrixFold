@@ -151,6 +151,9 @@ pub fn main(init: std.process.Init) !u8 {
     o.arena_bytes = (arena_gib orelse 0) << 30; // (0: the arena grows as the buffers ask)
     o.phase_timer = phases; // (in the pair handshake: a timed chunk runs its halves apart)
     o.disk = dsv41.disk.wanted(o.world); // sf-disk (TF_DS_PROMPT_DISK_*; both ranks alike: the handshake checks it)
+    o.loop = try dsv41.loop_adapter.Options.fromEnv();
+    const loop_env_world = if (std.c.getenv("TF_TP_WORLD")) |v| std.mem.span(v) else null;
+    try dsv41.loop_adapter.validateTopology(o.loop.?, o.rank, o.world, loop_env_world);
     // states kept inside replies (both ranks alike, as the server's rank 0 in native.zig: the handshake checks it)
     o.reply_states = dsv41.model.replyStatesFrom(if (std.c.getenv("TF_DS_REPLY_STATES")) |v| std.mem.span(v) else null) catch |err| {
         log_time.print("tf-dsv41-lanes: {s}\n", .{dsv41.model.reply_states_help});

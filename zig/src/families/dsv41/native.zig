@@ -32,6 +32,7 @@ const std = @import("std");
 const gpu = @import("gpu");
 const lanes = @import("lanes");
 const model = @import("model.zig");
+const loop_adapter = @import("loop_adapter.zig");
 const lanes_mod = @import("lanes.zig");
 const round = @import("round.zig");
 const draft_mod = @import("draft.zig");
@@ -110,6 +111,8 @@ pub const Snaps = struct {
     /// Whether a kept state restores for a prompt of this many tokens, and whether it still holds its rows.
     resumes: *const fn (*anyopaque, *anyopaque, u32) bool,
     live: *const fn (*anyopaque, *anyopaque) bool,
+    /// Whether a kept state was saved by a looped request (null: mode-neutral).
+    mode: *const fn (*anyopaque, *anyopaque) ?bool,
 };
 
 /// The rank's model and the backend over it (what `open` hands the server, freed by `deinit`).
@@ -173,6 +176,8 @@ pub fn weightBytes(io: std.Io, dir: []const u8) u64 {
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []const u8, kernels: []const u8, o: Options) !Loaded {
     const world = std.fmt.parseInt(u32, getenv("TF_TP_WORLD") orelse "2", 10) catch return error.BadWorld;
     if (world != 2 and world != 4) return error.BadWorld; // TP2, or the four-node 2D split
+    const loop_cfg = try loop_adapter.Options.fromEnv();
+    try loop_adapter.validateTopology(loop_cfg, 0, world, getenv("TF_TP_WORLD"));
     const master = link.parseIp(getenv("TF_TP_MASTER") orelse return error.NoMaster) catch return error.BadMaster;
     const port = std.fmt.parseInt(u16, getenv("TF_TP_PORT") orelse "29620", 10) catch return error.BadPort;
     const arena_gib = if (getenv("TF_DS_ARENA_GIB")) |t| std.fmt.parseInt(usize, t, 10) catch return error.BadArena else 0;
@@ -225,6 +230,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
         .hip_kit = getenv("TF_DS_HIP_KIT") orelse if (gpu.backend == .hip) kernels else null, // HIP: the host's kit
         .open_coll = if (gpu.backend == .hip) @import("tcp_coll.zig").open else null,
         .disk = @import("disk.zig").wanted(world), // TF_DS_PROMPT_DISK_*: kept prompt states on disk (disk.zig)
+        .loop = loop_cfg,
         .reply_states = reply_states,
     });
     errdefer st.m.close();
@@ -275,7 +281,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     };
     // the pool is the model's (preallocated): a stream takes no device memory of its own
     const L = lanes_mod.Lanes;
-    const snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .resumes = L.snapResumesFn, .live = L.snapLiveFn, .tail = @intCast(st.m.cfg.window) };
+    const snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .resumes = L.snapResumesFn, .live = L.snapLiveFn, .mode = L.snapModeFn, .tail = @intCast(st.m.cfg.window) };
     return .{ .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.eng.round_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .cache_images = true, .reply_rows = if (reply_states) model.reply_rows else 0, .vision = hook, .structures = st.vocab != null, .context_window = lanes_mod.usableContext(st.m.context_cap, st.m.eng.round_rows) };
 }
 
@@ -334,6 +340,16 @@ pub fn diskCounts(out: *[7]u64) bool {
 pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.BadWorld => "the native DeepSeek-V4.1 engine runs tensor parallel over two GPUs or the four nodes of the 2D split (CUDA builds): set TF_TP_WORLD=2, or 4 on CUDA",
+        error.BadLoopDepth => "LOOP_DEPTH is 1 (stock, the default) or 2 (the R5-A loop adapter path)",
+        error.BadLoopFlag => "LOOP_ZERO is 0 (an adapter, the default) or 1 (the zero-entry schedule at LOOP_DEPTH=2)",
+        error.LoopNeedsAdapter => "LOOP_DEPTH=2 needs LOOP_ADAPTER=/path/to/r5a-000300, or LOOP_ZERO=1 for the zero-entry schedule",
+        error.LoopNoAdapter, error.LoopIncompleteAdapter => "LOOP_ADAPTER needs loop.json, entry.safetensors, core/adapter.safetensors and coda/adapter.safetensors",
+        error.LoopNeedsTp2 => "LOOP_DEPTH=2 runs on the TP2 pair only: set TF_TP_WORLD=2 on both ranks",
+        error.LoopMismatch => "the ranks must agree on LOOP_DEPTH, LOOP_ADAPTER, LOOP_ZERO and the LoopCD settings, and TF_TP_WORLD must match the launch",
+        error.LoopCdNeedsDepth2 => "LoopCD (LOOP_CD_OMEGA or LOOP_CD_REF) is a LOOP_DEPTH=2 setting: unset it at depth 1",
+        error.BadLoopCdOmega => "LOOP_CD_OMEGA is a finite float (0: LoopCD off, the default; the reference uses 0.3 at depth 2)",
+        error.BadLoopCdRef => "LOOP_CD_REF is prev (the default) or first",
+        error.LoopNotImplemented => "this LOOP_DEPTH=2 path is not implemented",
         error.NotPortedYet => "this request reaches a path the port does not have yet (the engine's log names its site)",
         error.NeedsTopK => "sampling with top_k off (the nucleus over the whole vocabulary) is not ported yet: send top_k from 1 to 56, or temperature 0",
         error.TooManyCandidates => "top_k above 56 is beyond this engine's sampler (top_k + 8 candidates, at most 64): send top_k from 1 to 56",

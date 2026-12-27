@@ -67,6 +67,9 @@ pub const Kernels = struct {
     gemm_batch: [17][2]?gpu.Function = @splat(@splat(null)),
     /// Optional TF_DS_GEMM_BM override: 0 = force bm 128, 1 = force bm 256, null = gemmTile heuristic.
     bm_override: ?usize = null,
+    /// The loop's shared-expert GEMMs for k2 4/6 (registered separately so stock's matmul keeps its unpack path and
+    /// stays bit-identical to the previous deployment); only matmulShared reads them.
+    shared_gemm: [17][2]?gpu.Function = @splat(@splat(null)),
     /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
     kit_owned: bool = false,
 
@@ -265,12 +268,16 @@ pub fn gemmTile(n: usize, m: usize) usize {
 
 /// exl3.gemm: out [m, N] (row stride os, bf16 or fp32) = H128(xh @ W_q) / sqrt(128) * svh from the rotated rows xh
 /// [m, K] (rot_in's) and the layer's words in the strips layout, a program a (row tile, 128-column strip).
+fn gemmWithTile(k: *const Kernels, stream: gpu.Stream, l: weights.Linear, xh: u64, out: u64, out_type: tri_markov.OutType, os: usize, m: usize, tile: usize) !void {
+    const f = k.gemm[l.k2][tile] orelse return error.MissingKernel;
+    return gemmFn(stream, l, xh, out, out_type, os, m, tile, f);
+}
+
 pub fn gemm(k: *const Kernels, stream: gpu.Stream, l: weights.Linear, xh: u64, out: u64, out_type: tri_markov.OutType, os: usize, m: usize) !void {
     return gemmWithTile(k, stream, l, xh, out, out_type, os, m, k.bm_override orelse gemmTile(l.n, m));
 }
 
-fn gemmWithTile(k: *const Kernels, stream: gpu.Stream, l: weights.Linear, xh: u64, out: u64, out_type: tri_markov.OutType, os: usize, m: usize, tile: usize) !void {
-    const f = k.gemm[l.k2][tile] orelse return error.MissingKernel;
+fn gemmFn(stream: gpu.Stream, l: weights.Linear, xh: u64, out: u64, out_type: tri_markov.OutType, os: usize, m: usize, tile: usize, f: gpu.Function) !void {
     const s = exl3_linear.strides(l);
     const bm: usize = if (tile == 1) 256 else 128;
     var args: gpu.Args = .{};
@@ -286,6 +293,17 @@ fn gemmWithTile(k: *const Kernels, stream: gpu.Stream, l: weights.Linear, xh: u6
     args.add(@as(c_int, @intCast(l.n)));
     args.add(@as(c_int, @intFromBool(out_type == .fp32)));
     try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((l.n / 128) * ((m + bm - 1) / bm)) }, .block = .{ .x = 256 } }, stream, &args);
+}
+
+/// matmul for the loop's shared-expert views: prefers the kit's shared_gemm (k2 4/6) and otherwise falls back to
+/// gemm or unpack + the Triton _gemm exactly as matmul does. Stock's matmul does not see shared_gemm, so its path
+/// and bit-identity stay as deployed.
+pub fn matmulShared(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x: u64, x_dtype: DType, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize, m: usize) !void {
+    try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
+    const tile = gemmTile(l.n, m);
+    if (k.shared_gemm[l.k2][tile] orelse k.gemm[l.k2][tile]) |f| return gemmFn(t.stream, l, ws.xh, out, out_type, os, m, tile, f);
+    try unpack(k, t.stream, l, ws.w);
+    try tri_markov.matmul(t, ws.xh, ws.w, ws.h, l.svh, null, out, out_type, os, m, l.k, l.n);
 }
 
 /// prefill.Workspace.hadamard: H [128, 128] bf16, 1 - 2 * parity(i & j) (the bits of +-1.0).

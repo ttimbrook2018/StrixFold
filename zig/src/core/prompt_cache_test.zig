@@ -34,11 +34,20 @@ pub const Fake = struct {
     peer: ?*Peer = null, // speed-up mode's rank 1: it keeps the same states and drops them only when a request names them
     window: u32 = 0, // checked(): a state resumes a prompt only this many tokens or more before its end
     dead_at: u32 = 0, // checked(): the state at this position lost its rows (0: none)
+    save_mode: bool = false, // moded(): the mode of states saved now
 
-    const State = struct { at: u32, sum: u64 };
+    pub const State = struct { at: u32, sum: u64, mode: bool = false };
 
     pub fn snapshots(f: *Fake) Snapshots {
         return .{ .ptr = f, .vtable = &.{ .bytes = bytesFn, .save = saveFn, .restore = restoreFn, .drop = dropFn } };
+    }
+    /// With a mode per saved state: lookup/keep filter states by the mode they were saved with.
+    pub fn moded(f: *Fake) Snapshots {
+        return .{ .ptr = f, .vtable = &.{ .bytes = bytesFn, .save = saveFn, .restore = restoreFn, .drop = dropFn, .mode = modeFn } };
+    }
+    fn modeFn(_: *anyopaque, saved: Saved) ?bool {
+        const st: *State = @ptrCast(@alignCast(saved));
+        return st.mode;
     }
     /// With the family's resume check: a state resumes only `window` or more tokens before the end; `dead_at` is lost.
     pub fn checked(f: *Fake) Snapshots {
@@ -122,7 +131,7 @@ pub const Fake = struct {
         if (f.fail_save) return error.CopyFailed;
         if (at != f.at) return error.NotAtMark;
         const st = try f.gpa.create(State);
-        st.* = .{ .at = f.at, .sum = f.sum };
+        st.* = .{ .at = f.at, .sum = f.sum, .mode = f.save_mode };
         f.live += 1;
         if (f.peer) |p| {
             p.held += 100 + at;
@@ -148,7 +157,7 @@ pub const Fake = struct {
 
     /// A prompt pass from `plan.from`, keeping at each mark; returns the sum a fresh pass would give.
     pub fn pass(f: *Fake, s: *Store, prompt: []const u32, plan: Plan) u64 {
-        if (plan.from == 0) f.* = .{ .gpa = f.gpa, .fail_save = f.fail_save, .fail_restore = f.fail_restore, .live = f.live, .spare_bytes = f.spare_bytes, .peer = f.peer, .window = f.window, .dead_at = f.dead_at };
+        if (plan.from == 0) f.* = .{ .gpa = f.gpa, .fail_save = f.fail_save, .fail_restore = f.fail_restore, .live = f.live, .spare_bytes = f.spare_bytes, .peer = f.peer, .window = f.window, .dead_at = f.dead_at, .save_mode = f.save_mode };
         if (f.peer) |p| p.in_pass = true;
         defer if (f.peer) |p| {
             p.in_pass = false;
@@ -611,4 +620,35 @@ test "a state that lost its rows: an earlier one resumes, and the lost one leave
     try std.testing.expectEqual(@as(usize, 1), s.entries.items.len); // the lost one left the store when find met it
     try std.testing.expectEqual(@as(usize, 1), f.live);
     try std.testing.expectEqual(@as(u32, 2), s.find(&t2, &.{}).?.at);
+}
+
+test "a prompt resumes the kept state of its mode, and another mode's state is kept beside it" {
+    const gpa = std.testing.allocator;
+    var f: Fake = .{ .gpa = gpa };
+    var s = Store.init(gpa, f.moded(), .{ .min_prompt = 0 }, 1 << 20);
+    defer s.deinit();
+    const t = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    f.at = 4;
+    f.save_mode = false;
+    try std.testing.expect(s.keepSealedMode(&t, &.{}, 4, null, &.{}, false));
+    f.save_mode = true;
+    try std.testing.expect(s.keepSealedMode(&t, &.{}, 4, null, &.{}, true));
+    try std.testing.expectEqual(@as(usize, 2), s.entries.items.len); // both modes at the same prefix
+    const stock = s.findSealedMode(&t, &.{}, &.{}, false).?;
+    const loop = s.findSealedMode(&t, &.{}, &.{}, true).?;
+    try std.testing.expectEqual(@as(u32, 4), stock.at);
+    try std.testing.expectEqual(@as(u32, 4), loop.at);
+    try std.testing.expect(!(@as(*Fake.State, @ptrCast(@alignCast(stock.saved)))).mode);
+    try std.testing.expect((@as(*Fake.State, @ptrCast(@alignCast(loop.saved)))).mode);
+    try std.testing.expectEqual(@as(u32, 4), s.peekSealedMode(&t, &.{}, &.{}, false));
+    try std.testing.expectEqual(@as(u32, 4), s.peekSealedMode(&t, &.{}, &.{}, true));
+    f.at = 6;
+    f.save_mode = true;
+    try std.testing.expect(s.keepSealedMode(&t, &.{}, 6, null, &.{}, true));
+    try std.testing.expectEqual(@as(u32, 4), s.findSealedMode(&t, &.{}, &.{}, false).?.at); // stock stays stock
+    try std.testing.expectEqual(@as(u32, 6), s.findSealedMode(&t, &.{}, &.{}, true).?.at); // loop gets its longer state
+    try std.testing.expectEqual(@as(u32, 4), s.peekSealedMode(&t, &.{}, &.{}, false));
+    try std.testing.expectEqual(@as(u32, 6), s.peekSealedMode(&t, &.{}, &.{}, true));
+    try std.testing.expect(s.keepSealedMode(&t, &.{}, 6, null, &.{}, true)); // same mode dedups
+    try std.testing.expectEqual(@as(usize, 3), s.entries.items.len);
 }
