@@ -166,3 +166,29 @@ are partly in the cache can reserve memory ahead of an earlier one, and then nei
   waits for, always runs). It bounds host memory when several screenshot-heavy requests arrive at once.
 - `IMAGE_MEMO=65536` makes the server remember each picture's preparation by its bytes, and prepare a picture's
   payload only when the tower encodes it, which saves time and host memory on long screenshot histories.
+
+## The loop adapter (depth 2)
+
+`LOOP_DEPTH` unset or `1` is stock: no adapter read and no loop token in the handshake or disk identity.
+`LOOP_DEPTH=2` runs the R5-A recurrent-depth path (prefill and decode) and needs `LOOP_ADAPTER=<export dir>`
+or `LOOP_ZERO=1` for the zero-entry schedule. Both ranks must agree on the loop settings and run a two-rank
+pair. The settings in `serve.conf` forward the engine's `LOOP_*` names; the engine also accepts the
+`TF_DS_LOOP_ADAPTER`, `TF_DS_LOOP_ZERO`, `TF_DS_LOOP_CD_OMEGA` and `TF_DS_LOOP_CD_REF` aliases, and
+`LOOP_MODE` is exported as `TF_DS_LOOP_MODE`.
+
+- `LOOP_MODE` chooses the per-request policy: empty/always runs every request at depth 2, off never does,
+  think runs only while a thinking request's think block is open, effort_think runs that only at high/xhigh/max
+  effort, and auto/effort choose always/off from thinking and effort.
+- `LOOP_CD_OMEGA` (`0.3` in the reference) and `LOOP_CD_REF` (`prev` or `first`) enable LoopCD-Hidden for
+  the depth-2 coda; any nonzero omega or explicit ref is refused at depth 1.
+- `LORA_FP32=1` keeps the fp32 loop kernels (the reference arithmetic). Empty/0 is the hybrid: prompt chunks
+  of at least 64 rows use fused BF16 hipBLAS GEMMs and decode windows use fp32 loop kernels, measured 6-8%
+  faster there on gfx1151.
+- `TF_DS_LORA_DECODE_BF16=1` selects the engine's `bf16_t` decode LoRA kernels. It is read directly from the
+  environment by the engine, but `serve_lib.sh` does not forward it yet, so it is not a `serve.conf` key.
+
+Measured evidence for the loop build (same commit, fresh caches, greedy): the depth-2 correctness gate passed
+8/8 (prompt rows, depth-2 non-thinking equality with depth 1, drafts on/off, fresh/resumed, thinking,
+concurrent, tool calls, cross-mode cache). GSM8K-100 non-thinking was 100/100 at depths 1 and 2 with identical
+`token_sha`; GSM8K-100 thinking was 98/100 at both depths (0 discordant), with 20% fewer reasoning tokens and
+8% more wall time. These small paired samples rule out a large regression, not a small effect.
