@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import sys
 
 import numpy as np
 
@@ -252,8 +253,22 @@ def gen_row_local(rng, rows, k):
     }
 
 
+def numpy_hazard():
+    """A message when this numpy build reuses the left operand as ufunc output, else None."""
+    def probe():
+        a = np.ones((512, 512), dtype=np.float64)
+        return a * a is a
+    if not probe():
+        return None
+    return (f"numpy {np.__version__} on Python {sys.version_info.major}.{sys.version_info.minor} reuses the left "
+            "operand as ufunc output (temporary elision); run with numpy>=2 on a supported Python")
+
+
 def main():
     """Write PR3 fixture files and pr3_cases.json."""
+    hazard = numpy_hazard()
+    if hazard:
+        raise SystemExit(hazard)
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="loop-fixtures")
     args = ap.parse_args()
