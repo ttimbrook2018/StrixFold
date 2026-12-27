@@ -19,6 +19,8 @@ const std = @import("std");
 const gpu = @import("gpu");
 const dsv41 = @import("dsv41");
 const loop = dsv41.loop_ops;
+const exl3_experts = dsv41.exl3_experts;
+const weights = dsv41.weights;
 const hip_load = dsv41.hip_load;
 const ref = dsv41.loop_adapter.reference;
 const st = dsv41.safetensors;
@@ -147,6 +149,7 @@ const Env = struct {
     d: *const gpu.Driver,
     s: gpu.Stream,
     k: loop.Kernels,
+    xk: exl3_experts.Kernels,
 };
 
 const Case = struct {
@@ -749,6 +752,93 @@ fn checkLoraF32(r: *Receipt, e: *const Env, c: Case) !void {
     try r.expect(t_bad == 0 and out_bad == 0, "synthetic fp32 path is not bit exact", .{});
 }
 
+/// The promptAdd regression: the fused prompt experts (pf) have no `add` in their ABI, so add != 0
+/// must take the generic path, which adds it in the down-combine. Synthetic small shapes; the
+/// check is out(add!=0) == out(add==0) + add, elementwise.
+fn checkPromptAdd(r: *Receipt, e: *const Env, c: Case) !void {
+    _ = c;
+    const d = 1024;
+    const i = 128;
+    const ec = 4;
+    const slots = 2;
+    const rows = 64;
+    var trellis = try gpu.DeviceBuffer.alloc(e.d, 1 << 20);
+    defer trellis.free();
+    var gate_ptrs = try upload(e, &fillU64(ec, trellis.ptr));
+    defer gate_ptrs.free();
+    var up_ptrs = try upload(e, &fillU64(ec, trellis.ptr));
+    defer up_ptrs.free();
+    var down_ptrs = try upload(e, &fillU64(ec, trellis.ptr));
+    defer down_ptrs.free();
+    var gate_k2 = try upload(e, &fillI32(ec, 4));
+    defer gate_k2.free();
+    var up_k2 = try upload(e, &fillI32(ec, 4));
+    defer up_k2.free();
+    var down_k2 = try upload(e, &fillI32(ec, 4));
+    defer down_k2.free();
+    const sz = exl3_experts.Scratch.sizes(rows, slots, d, i, ec);
+    var scb: [14]gpu.DeviceBuffer = undefined;
+    for (0..14) |j| scb[j] = try gpu.DeviceBuffer.alloc(e.d, sz[j]);
+    defer for (&scb) |*b| b.free();
+    const sc = exl3_experts.Scratch{ .rows = rows, .slots = slots, .xg = scb[0].ptr, .xu = scb[1].ptr, .xd = scb[2].ptr, .z = scb[3].ptr, .no_y = scb[4].ptr, .ids = scb[5].ptr, .count = scb[6].ptr, .counts = scb[7].ptr, .members = scb[8].ptr, .work_gu = scb[9].ptr, .work_d = scb[10].ptr, .order = scb[11].ptr, .jobs = scb[12].ptr, .meta = scb[13].ptr };
+    var x = std.mem.zeroes([rows * d]u16);
+    var pick = std.mem.zeroes([rows * slots]i32);
+    var wts = std.mem.zeroes([rows * slots]f32);
+    var add = std.mem.zeroes([rows * d]f32);
+    for (0..rows * slots) |j| pick[j] = @intCast(j % ec);
+    for (0..rows * slots) |j| wts[j] = 1.0;
+    for (0..rows * d) |j| add[j] = @floatFromInt(j % 7);
+    var d_x = try upload(e, &x);
+    defer d_x.free();
+    var d_pick = try upload(e, &pick);
+    defer d_pick.free();
+    var d_wts = try upload(e, &wts);
+    defer d_wts.free();
+    var d_add = try upload(e, &add);
+    defer d_add.free();
+    var out0 = try gpu.DeviceBuffer.alloc(e.d, rows * d * 4);
+    defer out0.free();
+    var out1 = try gpu.DeviceBuffer.alloc(e.d, rows * d * 4);
+    defer out1.free();
+    var suh_g = try gpu.DeviceBuffer.alloc(e.d, d * 2);
+    defer suh_g.free();
+    var suh_u = try gpu.DeviceBuffer.alloc(e.d, d * 2);
+    defer suh_u.free();
+    var svh_g = try gpu.DeviceBuffer.alloc(e.d, i * 2);
+    defer svh_g.free();
+    var svh_u = try gpu.DeviceBuffer.alloc(e.d, i * 2);
+    defer svh_u.free();
+    var suh_d = try gpu.DeviceBuffer.alloc(e.d, i * 2);
+    defer suh_d.free();
+    var svh_d = try gpu.DeviceBuffer.alloc(e.d, d * 2);
+    defer svh_d.free();
+    const ex = weights.Experts{ .trellis = trellis.ptr, .gate_ptr = gate_ptrs.ptr, .up_ptr = up_ptrs.ptr, .down_ptr = down_ptrs.ptr, .gate_k2 = gate_k2.ptr, .up_k2 = up_k2.ptr, .down_k2 = down_k2.ptr, .suh_g = suh_g.ptr, .suh_u = suh_u.ptr, .svh_g = svh_g.ptr, .svh_u = svh_u.ptr, .suh_d = suh_d.ptr, .svh_d = svh_d.ptr, .count = ec, .dims = d, .width = i, .k2_gu = .{ 4, 4 }, .k2_d = .{ 4, 4 }, .down_k = i, .down_n = d, .k2_masks = .{ 16, 16 } };
+    try exl3_experts.promptAdd(&e.xk, e.s, ex, sc, d_x.ptr, d, d_pick.ptr, d_wts.ptr, out0.ptr, rows, 10.0, 0);
+    try exl3_experts.promptAdd(&e.xk, e.s, ex, sc, d_x.ptr, d, d_pick.ptr, d_wts.ptr, out1.ptr, rows, 10.0, d_add.ptr);
+    try e.s.synchronize();
+    var o0 = std.mem.zeroes([rows * d]f32);
+    var o1 = std.mem.zeroes([rows * d]f32);
+    try download(e, out0, &o0);
+    try download(e, out1, &o1);
+    var bad: usize = 0;
+    for (0..rows * d) |j| {
+        if (o1[j] != o0[j] + add[j]) bad += 1;
+    }
+    r.note("out(add!=0) vs out(0)+add: {d} mismatches of {d}", .{ bad, rows * d });
+    try r.expect(bad == 0, "the add is not included in the prompt experts output", .{});
+}
+
+fn fillU64(comptime n: usize, v: u64) [n]u64 {
+    var a: [n]u64 = undefined;
+    for (&a) |*x| x.* = v;
+    return a;
+}
+fn fillI32(comptime n: usize, v: i32) [n]i32 {
+    var a: [n]i32 = undefined;
+    for (&a) |*x| x.* = v;
+    return a;
+}
+
 fn readBack(gpa: std.mem.Allocator, d: *const gpu.Driver, ptr: u64, len: usize) ![]u8 {
     const out = try gpa.alloc(u8, len);
     errdefer gpa.free(out);
@@ -865,8 +955,9 @@ pub fn main(init: std.process.Init) !u8 {
     var s = try gpu.Stream.init(&d, true);
     defer s.deinit();
     const k = try hip_load.loop(kit);
+    const xk = try hip_load.exl3Experts(kit);
     std.debug.print("kit {s}: {d} objects, {d} kernels, manifest sha256 {s}, strict {}; loop kernels bound\n", .{ kit_dir.?, kit.m.objects.len, kit.m.kernels.len, &kit.manifest_sha256, kit.strict });
-    var e: Env = .{ .gpa = gpa, .io = io, .d = &d, .s = s, .k = k };
+    var e: Env = .{ .gpa = gpa, .io = io, .d = &d, .s = s, .k = k, .xk = xk };
     var r: Receipt = .{ .gpa = gpa };
     const fixtures = fixturesPresent(gpa, io);
     if (!fixtures) std.debug.print("loop fixtures absent: skipping fixture-backed cases; running synthetic lora_f32 only\n", .{});
@@ -918,6 +1009,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const synthetic_case: Case = .{ .name = "lora_f32", .rows = 7, .kind = .lora };
     try r.run("lora_f32", checkLoraF32, .{ &e, synthetic_case });
+    const prompt_case: Case = .{ .name = "prompt_add", .rows = 64, .kind = .entry };
+    try r.run("prompt_add", checkPromptAdd, .{ &e, prompt_case });
     if (std.c.getenv("TF_DS_LOOP_TEST_ADAPTER") != null) {
         for (0..2) |rank| {
             const resident_case: Case = .{ .name = "resident", .rows = rank, .kind = .entry };
