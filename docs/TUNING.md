@@ -187,8 +187,19 @@ pair. The settings in `serve.conf` forward the engine's `LOOP_*` names; the engi
 - `TF_DS_LORA_DECODE_BF16=1` selects the engine's `bf16_t` decode LoRA kernels. It is read directly from the
   environment by the engine, but `serve_lib.sh` does not forward it yet, so it is not a `serve.conf` key.
 
-Measured evidence for the loop build (same commit, fresh caches, greedy): the depth-2 correctness gate passed
-8/8 (prompt rows, depth-2 non-thinking equality with depth 1, drafts on/off, fresh/resumed, thinking,
-concurrent, tool calls, cross-mode cache). GSM8K-100 non-thinking was 100/100 at depths 1 and 2 with identical
-`token_sha`; GSM8K-100 thinking was 98/100 at both depths (0 discordant), with 20% fewer reasoning tokens and
-8% more wall time. These small paired samples rule out a large regression, not a small effect.
+Measured evidence (OpenEvals-style paired reports, fresh caches, fixed sampling; arms: `stock` = upstream
+`80c2a3cc`, `d1` = the loop build at `LOOP_DEPTH=1`, `d2` = the loop build at `LOOP_DEPTH=2`):
+
+| Benchmark | stock | d1 | d2 | stock -> d2 | 95% CI | McNemar p |
+|---|---|---|---|---|---|---|
+| GSM8K-100 non-thinking | 100/100 | 100/100 | 100/100 | 0 | [0, 0] | 1.0 |
+| GSM8K-100 thinking | 98/100 | 98/100 | 98/100 | 0 | [0, 0] | 1.0 |
+| GSM8K-300 thinking | 291/300 | 291/300 | 295/300 | +1.33pp | [+0.33, +2.67] | 0.125 |
+| Agentic19 | 14/19 | 13/19 | 17/19 | +15.79pp | [-5.26, +36.84] | 0.375 |
+| Hard20 | not run | 17/18 | 18/18 | +5.56pp (d1 -> d2) | [0, +16.67] | 1.0 |
+
+The depth-2 correctness gate passed 8/8 (prompt rows, depth-2 non-thinking equality with depth 1, drafts on/off,
+fresh/resumed, thinking, concurrent, tool calls, cross-mode cache). On GSM8K the flag-off arm is byte-identical to
+stock; on Agentic19 it is not (one task), so flag-off is not a substitute for the upstream baseline. GSM8K-300
+thinking is the only benchmark whose 95% CI excludes 0 (a small gain, 4 discordant pairs, McNemar p=0.125); the
+Agentic19 and Hard20 intervals include 0 and are inconclusive. Hard20 has no upstream arm.
