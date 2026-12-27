@@ -192,15 +192,13 @@ pub const Disk = struct {
             d.chain.clearRetainingCapacity();
             return;
         };
-        // the mode is part of the key: a stock state and a looped state of the same prompt never collide, so a
-        // request can never resume the other mode's state (the disk twin of keptModeRefusal).
-        var h0 = d.h0;
-        if (loop) {
-            var h = std.crypto.hash.sha2.Sha256.init(.{});
-            h.update(&h0);
-            h.update("loop");
-            h0 = h.finalResult();
-        }
+        // Both modes are domain-separated from the untagged key: a pre-upgrade state (saved under the
+        // untagged h0) matches neither, so no request resumes it after the upgrade. The disk twin of
+        // keptModeRefusal.
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(&d.h0);
+        h.update(if (loop) "loop" else "stock");
+        const h0 = h.finalResult();
         chainKeys(h0, ids, spans, d.chain.items);
         d.passing = true;
         d.streaming = false;

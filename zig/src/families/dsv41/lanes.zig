@@ -3256,6 +3256,10 @@ test "a resume whose extent leaves the pool and cannot move: its source goes sta
     defer PassDisk.close(&d);
     d.beginPass(std.mem.sliceAsBytes(key), &.{}, false);
     try d.tier.states.put(gpa, d.chain.items[3], .{ .k = 4, .bytes = 0, .used = 0, .status = .complete, .keys = &.{} });
+    // a pre-upgrade state under the untagged key (longer than the stock one): neither mode may see it
+    var old_chain: [4][32]u8 = undefined;
+    disk_mod.chainKeys(d.h0, std.mem.sliceAsBytes(key), &.{}, old_chain[0..]);
+    try d.tier.states.put(gpa, old_chain[3], .{ .k = 8, .bytes = 0, .used = 0, .status = .complete, .keys = &.{} });
     try std.testing.expectEqual(@as(u32, 0), diskLongest(&d, key.len, 128, 4));
     try std.testing.expectEqual(@as(u32, 4), diskLongest(&d, key.len, 128, 0));
     // the mode is part of the disk key: a looped pass does not see the stock state, and the stock pass does
