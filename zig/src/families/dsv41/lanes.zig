@@ -1082,7 +1082,7 @@ pub const Lanes = struct {
         const cut = self.held != null; // (sf-disk's pass stays the paused prompt's: a cut-in reads and keeps in memory)
         var disk_k: u32 = 0;
         if (self.passDisk()) |d| if (!d.off and keyed) {
-            d.beginPass(std.mem.sliceAsBytes(key), s.cache_spans, s.wantsLoop());
+            d.beginPass(std.mem.sliceAsBytes(key), s.cache_spans, s.wantsLoop() and self.m.loop_resident != null);
             const k_min: u32 = if (kept) |sn| @intCast(sn.at / model.chunk_rows) else 0;
             disk_k = diskLongest(d, len, m.cfg.window, k_min);
             if (disk_k > 0) kept = null; // (left kept in memory: not failed)
@@ -1142,7 +1142,7 @@ pub const Lanes = struct {
             }
         }
         // the pictures (spans, digests): rank 1 keys its disk states as rank 0 does (its sequence holds -1 there)
-        try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{}, s.wantsLoop());
+        try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{}, s.wantsLoop() and self.m.loop_resident != null);
         try m.fillBegin(slot, base);
         const replay = len -| m.cfg.window;
         var start: usize = 0;
