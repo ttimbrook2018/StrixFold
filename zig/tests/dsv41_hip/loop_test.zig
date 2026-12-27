@@ -764,6 +764,9 @@ fn checkPromptAdd(r: *Receipt, e: *const Env, c: Case) !void {
     const rows = 64;
     var trellis = try gpu.DeviceBuffer.alloc(e.d, 1 << 20);
     defer trellis.free();
+    // hipMalloc returns uninitialized pages; recycled VRAM may hold fp16 NaN/Inf, and 0 * NaN = NaN
+    // would make the check flaky. Zero the trellis and every scale/sign buffer so the run is deterministic.
+    try trellis.fill8(0, null);
     var gate_ptrs = try upload(e, &fillU64(ec, trellis.ptr));
     defer gate_ptrs.free();
     var up_ptrs = try upload(e, &fillU64(ec, trellis.ptr));
@@ -802,16 +805,22 @@ fn checkPromptAdd(r: *Receipt, e: *const Env, c: Case) !void {
     defer out1.free();
     var suh_g = try gpu.DeviceBuffer.alloc(e.d, d * 2);
     defer suh_g.free();
+    try suh_g.fill8(0, null);
     var suh_u = try gpu.DeviceBuffer.alloc(e.d, d * 2);
     defer suh_u.free();
+    try suh_u.fill8(0, null);
     var svh_g = try gpu.DeviceBuffer.alloc(e.d, i * 2);
     defer svh_g.free();
+    try svh_g.fill8(0, null);
     var svh_u = try gpu.DeviceBuffer.alloc(e.d, i * 2);
     defer svh_u.free();
+    try svh_u.fill8(0, null);
     var suh_d = try gpu.DeviceBuffer.alloc(e.d, i * 2);
     defer suh_d.free();
+    try suh_d.fill8(0, null);
     var svh_d = try gpu.DeviceBuffer.alloc(e.d, d * 2);
     defer svh_d.free();
+    try svh_d.fill8(0, null);
     const ex = weights.Experts{ .trellis = trellis.ptr, .gate_ptr = gate_ptrs.ptr, .up_ptr = up_ptrs.ptr, .down_ptr = down_ptrs.ptr, .gate_k2 = gate_k2.ptr, .up_k2 = up_k2.ptr, .down_k2 = down_k2.ptr, .suh_g = suh_g.ptr, .suh_u = suh_u.ptr, .svh_g = svh_g.ptr, .svh_u = svh_u.ptr, .suh_d = suh_d.ptr, .svh_d = svh_d.ptr, .count = ec, .dims = d, .width = i, .k2_gu = .{ 4, 4 }, .k2_d = .{ 4, 4 }, .down_k = i, .down_n = d, .k2_masks = .{ 16, 16 } };
     try exl3_experts.promptAdd(&e.xk, e.s, ex, sc, d_x.ptr, d, d_pick.ptr, d_wts.ptr, out0.ptr, rows, 10.0, 0);
     try exl3_experts.promptAdd(&e.xk, e.s, ex, sc, d_x.ptr, d, d_pick.ptr, d_wts.ptr, out1.ptr, rows, 10.0, d_add.ptr);
