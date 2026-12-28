@@ -204,13 +204,26 @@ build `80c2a3cc`, `d1` = loop build at `LOOP_DEPTH=1`, `d2` = loop build at `LOO
 | GSM8K-100 thinking (greedy) | 98/100 | 98/100 | 98/100 | 0 | [0, 0] | 1.0 |
 | GSM8K-300 thinking (greedy) | 291/300 | 291/300 | 295/300 | +1.33pp (stock -> d2) | [+0.33, +2.67] | 0.125 |
 | Agentic19 (greedy T=0, c=16) | 14/19 | 13/19 | 17/19 | +15.79pp (stock -> d2) | [-5.26, +36.84] | 0.375 |
-| Hard20 (seed 42, c=4, 18/20 matched) | not run | 17/18 (18/20 all) | 18/18 (2/20 incomplete) | +5.56pp (d1 -> d2) | [0, +16.67] | 1.0 |
+| Hard20 (seed 42, c=4, 20/20 matched) | 18/20 | 18/20 | 19/20 | +5.00pp (stock -> d2) | [0.0, +15.0] | 1.0 |
 
 The depth-2 correctness gate passed 8/8 (prompt rows 63/64/65/127/128/2048, depth-2 non-thinking equality with
 depth 1, drafts on/off, fresh/resumed, thinking, concurrent, tool calls, cross-mode sf-disk cache). On sequential
 greedy GSM8K-300, `d1` is 300/300 byte-identical to `stock`; on concurrent `c=16` Agentic19, batch-composition
 float order causes a 1-task difference between `stock` and `d1`, so `d1` is not a substitute for an upstream
-baseline under concurrency. On Hard20, two ARC tasks (`arc190_a`, `arc195_c`) did not complete on `d2`; over the
-18 matched tasks, mean completion tokens dropped from `4772.0` (`d1`) to `2946.7` (`d2`, −38.3%). GSM8K-300
-thinking is the only benchmark whose 95% CI excludes 0; Agentic19 and Hard20 intervals include 0 (inconclusive),
-and multi-seed public runs with published raw outputs remain pending.
+baseline under concurrency. On Hard20 (all 20 tasks complete on `stock` `80c2a3cc`, `d1`, and `d2` on `7c1e7245`),
+`stock` and `d1` matched 18/20 (1 cap hit on `arc190_a`, mean `6557.25` tokens), while `d2` passed 19/20 (0 cap
+hits, +1 win on `abc391_e`, 0 losses, mean `4443.35` tokens, −32.2%, total task wall time `1.632 h -> 1.422 h`,
+−12.9%). GSM8K-300 thinking is the only benchmark whose 95% CI excludes 0; Agentic19 and Hard20 intervals include
+0 (inconclusive), and multi-seed public runs remain pending.
+
+Alternating turn-based speed on `7c1e7245` vs `stock` (`80c2a3cc`, `PROMPT_CACHE_GIB=0`, `FROZEN_TIMING=1`,
+`DRAFTS=1`, `GRAPHS=1`, 2 cycles of `stock -> d1 -> d2`, 5 cold reps/turn non-thinking, 3 cold reps/turn greedy
+high-effort thinking):
+
+- Non-thinking (`code` / `prose` / `prefill` pooled medians, n=10 reps/arm; all 30 runs bit-identical across
+  `stock`, `d1`, and `d2` under `LOOP_MODE=think`): `stock` `76.74 / 42.26 / 1018.5`, `d1` `76.77 / 42.33 / 1012.1`,
+  `d2` `76.66 / 42.14 / 1026.8` tok/s.
+- Thinking (`math_think` / `code_think` pooled medians, n=6 reps/arm; `d1` bit-identical to `stock`): `stock`
+  `84.03` tok/s (`3.30 s`, 104/228 tok) and `61.58` tok/s (`8.20 s`, 349/485 tok); `d1` `84.06` tok/s (`3.30 s`)
+  and `61.55` tok/s (`8.21 s`); `d2` `63.56` tok/s (`3.70 s`, 88/187 tok, −15.4% reasoning) and `52.31` tok/s
+  (`6.35 s`, 194/310 tok, −44.4% reasoning, −22.6% wall time).
