@@ -165,3 +165,11 @@ The multimodal rotary and image-feature integration is adapted from MiaAI-Lab's
 [Flash Next vision patch 0008](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/blob/a3aa89835022c55ca8e55008c37785954834e04f/patches/0008-flash-next-vision.patch),
 MIT License, Copyright (c) 2026 MiaAI-Lab. The license is included in `LICENSES/MiaAI-Lab-MIT.txt`.
 The port preserves the v0.5 CUDA execution APIs and adds an offline EXL3 vision adapter.
+
+## Kalibrated Loop / sushi-dsv41-loop-v1
+
+The R5-A recurrent-depth loop schedule, `sushi-dsv41-loop-v1` adapter layout, shared-expert loop views, and
+LoopCD-Hidden design are adapted from
+[GaelicThunder/Kalibrated-Loop-DeepSeek-V4.1-2x-DGX-Spark](https://github.com/GaelicThunder/Kalibrated-Loop-DeepSeek-V4.1-2x-DGX-Spark)
+(Apache License 2.0, see [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)), ported to StrixFold's AMD HIP `gfx1151`
+engine from upstream PR #122 (`9d919f9d`).

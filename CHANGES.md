@@ -77,6 +77,7 @@ This covers `main` up to 21 December 2026. Rows without a name are ours. "Off" m
 | `tools/look/`, `docs/LOOK-AT-IMAGE.md` | Pictures described by a small local vision model |
 | `packaging/podman/`, `docs/FEDORA-PODMAN.md`, `docs/VOID-RUNIT.md` | StrixFold in a rootless Podman container |
 | `docs/GETTING-STARTED.md`, `docs/HARDWARE.md`, `docs/BOSGAME-M5.md`, `docs/FRAMEWORK-DESKTOP.md`, `docs/ACEMAGIC-F9A.md`, `docs/AGENTS.md` | Set-up guides, the list of boxes, and running agents |
+| `zig/kernels/hip/dsv41/loop.hip`, `zig/src/families/dsv41/loop_*.zig`, `tools/dsv41-hip/gen_pr{3,7}_*.py` | R5-A recurrent-depth loop (depth 2, LoopCD-Hidden, adaptive `LOOP_MODE=think`), adapted from [Kalibrated-Loop-DeepSeek-V4.1-2x-DGX-Spark](https://github.com/GaelicThunder/Kalibrated-Loop-DeepSeek-V4.1-2x-DGX-Spark) (Apache-2.0, see `THIRD_PARTY_NOTICES.md`) and upstream PR #122 (`9d919f9d`) |
 | `tools/m5-fans/` | A fan curve for the Bosgame M5 |
 | `tools/m5-usb4/` | The Bosgame M5's optional USB4 host-to-host setting: a kernel module (GPL-2.0, its text in `COPYING`), a script and a service |
 | `tools/ms-s1-usb4/` | The same setting for the front USB4 ports of a Minisforum MS-S1 MAX: a script and a service that use the `tools/m5-usb4/` module |

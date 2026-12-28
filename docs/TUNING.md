@@ -170,60 +170,73 @@ are partly in the cache can reserve memory ahead of an earlier one, and then nei
 ## The loop adapter (depth 2)
 
 `LOOP_DEPTH` unset or `1` runs the stock depth-1 path: no adapter files are read, no `loop=...` token is added to
-the handshake plan text, and greedy outputs match stock. Note that the binary itself bumps `frame_protocol` from
-`9` to `10` (so mixed-version pairs refuse at start) and domain-separates sf-disk prompt keys (`"stock"` vs
-`"loop"`) from pre-upgrade untagged keys so stale states are never cross-resumed.
+the handshake plan text, and outputs are bit-exact with `main` for identical batch composition. Note that the binary
+bumps `frame_protocol` from `9` to `10` (so mixed-version pairs refuse at start) and domain-separates sf-disk prompt
+keys (`"stock"` vs `"loop"`) from pre-upgrade untagged keys so stale states are never cross-resumed.
 
-`LOOP_DEPTH=2` runs the R5-A recurrent-depth path (prefill and decode) and needs `LOOP_ADAPTER=<export dir>`
-or `LOOP_ZERO=1` for the zero-entry schedule. Both ranks must agree on all loop and LoRA precision settings
-(enforced in the rank handshake) and run a two-rank pair. `serve.conf` uses short keys (`LOOP_DEPTH`,
-`LOOP_ADAPTER`, `LOOP_ZERO`, `LOOP_CD_OMEGA`, `LOOP_CD_REF`, `LOOP_MODE`, `LORA_FP32`, `LORA_DECODE_BF16`) and
-`serve_lib.sh` exports them to the engine as `TF_DS_LOOP_DEPTH`, `TF_DS_LOOP_ADAPTER`, `TF_DS_LOOP_ZERO`,
-`TF_DS_LOOP_CD_OMEGA`, `TF_DS_LOOP_CD_REF`, `TF_DS_LOOP_MODE` (lowercased), `TF_DS_LORA_FP32`, and
-`TF_DS_LORA_DECODE_BF16`. The engine treats `TF_DS_LOOP_*` as primary and retains `LOOP_*` / `DSV41_LOOP_*` as
-fallback aliases.
+`LOOP_DEPTH=2` is an opt-in R5-A recurrent-depth path (prefill and decode) and is **not bit-exact with `main` or
+depth 1** — logits and replies differ. It requires `LOOP_ADAPTER=<absolute path>` (or `$HOME/...`) or `LOOP_ZERO=1`
+for the zero-entry schedule. Both ranks must agree on all loop and LoRA precision settings (enforced in the rank
+handshake) and run a two-rank pair. `serve.conf` uses short keys (`LOOP_DEPTH`, `LOOP_ADAPTER`, `LOOP_ZERO`,
+`LOOP_CD_OMEGA`, `LOOP_MODE`, `LORA_FP32`, `LORA_DECODE_BF16`) and `serve_lib.sh` exports them to the engine as
+`TF_DS_LOOP_DEPTH`, `TF_DS_LOOP_ADAPTER`, `TF_DS_LOOP_ZERO`, `TF_DS_LOOP_CD_OMEGA`, `TF_DS_LOOP_MODE` (rank 0 only,
+lowercased, propagated per frame), `TF_DS_LORA_FP32`, and `TF_DS_LORA_DECODE_BF16`. The engine treats `TF_DS_LOOP_*`
+as primary and retains `LOOP_*` / `DSV41_LOOP_*` as fallback aliases.
 
-- `LOOP_MODE` chooses the per-request policy: empty/always runs every request at depth 2, off never does,
-  think runs only while a thinking request's think block is open, effort_think runs that only at high/xhigh/max
-  effort, and auto/effort choose always/off from thinking and effort. Under `LOOP_MODE=think` on a depth-2
-  model, stock (`T=1`) requests do not write to sf-disk (preserving cross-mode safety without storing partial
-  non-loop snapshots in the shared tier).
-- `LOOP_CD_OMEGA` (`0.3` in the reference; `0.15` in the measured runs below) and `LOOP_CD_REF` (`prev` or
-  `first`) enable LoopCD-Hidden for the depth-2 coda; any nonzero omega or explicit ref is refused at depth 1.
+- `LOOP_MODE` (rank 0, propagated per frame; not in `planSuffix`) chooses the per-request policy: empty/always runs
+  every request at depth 2, `off` never does, `think` loops only while a thinking request's think block is open and
+  effort is not `none`/`minimal`/`low`/`medium`, `effort_think` loops that only at `high`/`xhigh`/`max` effort, and
+  `auto`/`effort` choose always/off from thinking and effort. Under `LOOP_MODE=think` on a depth-2 model,
+  non-looped requests do not write to sf-disk and mixed-mode replies that closed `</think>` are not written into
+  shared reply states.
+- `LOOP_CD_OMEGA` (any finite float32; `0` = off, `0.3` in the reference, `0.15` in the measured runs below) enables
+  LoopCD-Hidden against the previous pass at depth 2; any nonzero value is refused at depth 1.
 - `LORA_FP32=1` (`TF_DS_LORA_FP32=1`, handshake-verified) keeps the fp32 loop kernels (the reference arithmetic).
   Empty/0 is the hybrid (not bit-exact with fp32): prompt chunks of at least 64 rows use fused BF16 hipBLAS GEMMs
   and decode windows use fp32 loop kernels, measured 6-8% faster there on gfx1151.
 - `LORA_DECODE_BF16=1` (`TF_DS_LORA_DECODE_BF16=1`, handshake-verified) selects the engine's `bf16_t` decode LoRA
   kernels on both ranks (opt-in, not bit-exact with fp32); refused at depth 1 and forwarded to both ranks at depth 2.
 
-Measured paired evidence (fresh caches, fixed settings; `stock` = upstream `fb3b84f3` + `allow_scratch`
-build `80c2a3cc`, `d1` = loop build at `LOOP_DEPTH=1`, `d2` = loop build at `LOOP_DEPTH=2`, `LOOP_MODE=think`,
-`LOOP_CD_OMEGA=0.15`). Multi-seed runs use task-clustered 95% bootstrap CIs (10,000 resamples over tasks):
+Measured paired evidence (cold caches, fixed sampling across arms, `GRAPHS=1`, `DRAFTS=1`, `LOOP_MODE=think`,
+`LOOP_CD_OMEGA=0.15`; `stock` = upstream `fb3b84f3` + `allow_scratch` build `80c2a3cc`; `d2` runs span `e1db9ac8`
+for greedy GSM8K/Agentic19, `7c1e7245` for Hard20 s42 + speed turns, and `c78cb65c` for Hard20 s43/s44 + 3-seed
+GSM8K-300). Multi-seed pass/token/wall CIs use task-clustered 95% bootstrap (10,000 resamples over tasks); single-run
+pass-rate CIs use Newcombe hybrid-score paired 95% CIs with exact two-sided McNemar `p` and one-sided 95%
+Clopper-Pearson non-inferiority bounds against a 5 pp gate:
 
 **Multi-seed sampled public benchmarks (`seeds 42, 43, 44`, `T=1.0`, `top_p=1.0`, `top_k=56`, `effort=high`, `c=4`):**
 
-| Benchmark (trials) | `stock` | `d2` | Pass Δ (95% CI, McNemar p) | Tokens (95% CI) | Mean wall / task (Δ s, % 95% CI) | Cap hits |
+| Benchmark (trials) | `stock` | `d2` | Pass Δ (95% CI, McNemar p, gate) | Tokens (95% CI) | Mean wall / task (Δ s, % 95% CI) | Cap hits |
 |---|---:|---:|---|---|---|---|
-| GSM8K-300 (300×3 = 900) | 880/900 (97.8%) | 882/900 (98.0%) | +0.22pp [−0.56, +1.11], p=0.80 | −24.3% [−29.9%, −18.4%] (reason −35.0%) | 14.69 s -> 15.85 s (+1.16 s, +7.9% [−0.6%, +17.0%]) | 2 -> 0 |
-| Hard20 / LCB v6 (20×3 = 60) | 52/60 (86.7%) | 51/60 (85.0%) | −1.67pp [−10.0, +6.67], p=1.00 | −31.0% [−43.3%, −16.3%] | 272.5 s -> 251.9 s (−20.5 s, −7.5% [−22.7%, +9.9%]) | 2 -> 0 |
+| GSM8K-300 (300×3 = 900) | 880/900 (97.8%) | 882/900 (98.0%) | +0.22pp [−0.56, +1.11], p=0.80 (NI ≤ 1.46pp) | −24.3% [−29.9%, −18.4%] (reason −35.0%) | 14.69 s -> 15.85 s (+1.16 s, +7.9% [−0.6%, +17.0%]) | 2 -> 0 |
+| Hard20 / LCB v6 (20×3 = 60) | 52/60 (86.7%) | 51/60 (85.0%) | −1.67pp [−10.0, +6.67], p=1.00 (inconclusive) | −31.0% [−43.3%, −16.3%] | 272.4 s -> 251.9 s (−20.5 s, −7.5% [−22.7%, +9.9%]) | 2 -> 0 |
 
 **Deterministic greedy benchmarks (`T=0`, single run):**
 
-| Benchmark (`n`, `c`) | `stock` | `d1` | `d2` | Pass Δ (95% CI, McNemar p) | Tokens (95% CI) | Mean wall / task (Δ s, % 95% CI) |
+| Benchmark (`n`, `c`) | `stock` | `d1` | `d2` | Pass Δ (`stock->d2`, Newcombe 95% CI, McNemar p, gate) | Tokens | Mean wall / task (Δ s) |
 |---|---:|---:|---:|---|---|---|
-| GSM8K-300 (`n=300`, `c=1`) | 291/300 | 291/300 | 295/300 | +1.33pp [+0.33, +2.67], p=0.125 | −13.1% [−16.0%, −10.4%] | 4.34 s -> 4.68 s (+0.34 s, +7.8% [+4.3%, +10.9%]) |
-| Agentic19 (`n=19`, `c=16`) | 14/19 | 13/19 | 17/19 | +15.8pp [−5.26, +36.84], p=0.375 | −55.5% [−71.9%, −25.5%] | 2536 s -> 1484 s (−1052 s, −41.5% [−50.6%, −29.6%]) |
-| GSM8K-100 NT / T (`n=100`, `c=1`) | 100/100 · 98/100 | 100/100 · 98/100 | 100/100 · 98/100 | 0pp [0, 0], p=1.00 | 0% · −12.9% | — |
+| GSM8K-300 (`n=300`, `c=1`) | 291/300 | 291/300 | 295/300 | +1.33pp [−0.14, +3.34], p=0.125 (NI ≤ 0.99pp, ns) | −13.1% | 4.34 s -> 4.68 s (+0.34 s, +7.8%) |
+| Agentic19 (`n=19`, `c=16`) | 14/19 | 13/19 | 17/19 | +15.8pp [−7.32, +38.15], p=0.375 (inconclusive) | −55.5% | 2,536 s -> 1,484 s (−1,052 s, −41.5%) |
+| GSM8K-100 slice (`n=100`⊂300, `c=1`) | 100/100 · 98/100 | 100/100 · 98/100 | 100/100 · 98/100 | 0pp, p=1.00 (subset of GSM8K-300; non-think · think) | 0% · −12.9% | — |
 
-The depth-2 correctness gate passed 8/8 (prompt rows 63/64/65/127/128/2048, depth-2 non-thinking equality with
-depth 1, drafts on/off, fresh/resumed, thinking, concurrent, tool calls, cross-mode sf-disk cache). On sequential
-greedy GSM8K-300 (`300/300`) and seed-42 Hard20 (`18/20`, `6557.25` tok), `d1` matches `stock`; on concurrent
-`c=16` Agentic19, batch-composition float order causes a 1-task difference between `stock` and `d1`, so `d1` is
-not a substitute for an upstream baseline under concurrency. Across both 3-seed sampled benchmarks, `d2` cuts
-tokens significantly (**−24.3%** on GSM8K-300 with **−35.0%** reasoning tokens; **−31.0%** on Hard20) and
-eliminates length cap hits (`2 -> 0` on both). In absolute wall time, short GSM8K problems add `+0.34 s`
-(sequential) to `+1.16 s` (`c=4`, CI includes 0), while longer coding and agentic workloads save `−20.5 s/task`
-on Hard20 (p95 lower on all 3 seeds) and `−1,052 s/task` (`−17.5 min`, **−41.5%**) on Agentic19.
+Key tradeoffs and caveats:
+- **Per-token decode vs task wall time:** depth-2 runs two passes through the core layers while thinking, cutting
+  per-token thinking decode rate (−24.4% on `math_think`, −15.1% on `code_think` below). On short GSM8K chains, the
+  per-token cost outweighs the token reduction (+0.34 s greedy, +1.16 s sampled `c=4`, CI includes 0). On longer
+  coding and multi-turn tasks, shorter reasoning chains offset the slower decode: Hard20 saves −20.5 s/task mean
+  (pooled `p95` 717.2 s -> 685.6 s, `max` 1,135 s -> 933 s; note Hard20 wall ratio CI `[0.773, 1.099]` includes 1.0
+  and seed-44 linear `p95` rose 523.6 s -> 822.6 s even as seed-44 `max` fell 1,023 s -> 842 s), and Agentic19
+  saves −1,052 s/task (`sum(task wall_s)` 48,183 s -> 28,202 s at `c=16`, `p95` 3,722 s -> 2,402 s) while raising
+  `finished_cleanly` from `9/19` to `16/19`.
+- **Quality gate:** GSM8K-300 passes the 5 pp non-inferiority gate in both 3-seed sampled (`9W/7L`, NI ≤ 1.46 pp)
+  and greedy (`4W/0L`, NI ≤ 0.99 pp, not statistically significant). Hard20 (`2W/3L`, `p=1.0`, CI `[−10.0, +6.67]`)
+  and Agentic19 (`4W/1L`, `p=0.375`, CI `[−7.32, +38.15]`) are **inconclusive** under the 5 pp gate due to sample
+  size; neither establishes superiority nor rules out a >5 pp swing.
+- **Depth-1 parity:** the correctness gate passed 8/8 (prompt rows 63/64/65/127/128/2048, depth-2 non-thinking
+  equality with depth 1, drafts on/off, fresh/resumed, thinking, concurrent, tool calls, cross-mode sf-disk cache).
+  On sequential greedy GSM8K-300 (`300/300`) and seed-42 Hard20 (`18/20`, `6557.25` tok), `d1` matches `stock`; on
+  concurrent `c=16` Agentic19, batch-composition float order causes a 1-task difference between `stock` and `d1`,
+  so `d1` is not a substitute for an upstream baseline under concurrency.
 
 Alternating turn-based speed on `7c1e7245` vs `stock` (`80c2a3cc`, `PROMPT_CACHE_GIB=0`, `FROZEN_TIMING=1`,
 `DRAFTS=1`, `GRAPHS=1`, 2 cycles of `stock -> d1 -> d2`, 5 cold reps/turn non-thinking, 3 cold reps/turn greedy
@@ -234,5 +247,5 @@ high-effort thinking):
   `d2` `76.66 / 42.14 / 1026.8` tok/s.
 - Thinking (`math_think` / `code_think` pooled medians, n=6 reps/arm; `d1` bit-identical to `stock`): `stock`
   `84.03` tok/s (`3.30 s`, 104/228 tok) and `61.58` tok/s (`8.20 s`, 349/485 tok); `d1` `84.06` tok/s (`3.30 s`)
-  and `61.55` tok/s (`8.21 s`); `d2` `63.56` tok/s (`3.70 s`, 88/187 tok, −15.4% reasoning) and `52.31` tok/s
-  (`6.35 s`, 194/310 tok, −44.4% reasoning, −22.6% wall time).
+  and `61.55` tok/s (`8.21 s`); `d2` `63.56` tok/s (−24.4% decode rate, `3.70 s`, 88/187 tok, −15.4% reasoning)
+  and `52.31` tok/s (−15.1% decode rate, `6.35 s`, 194/310 tok, −44.4% reasoning, −22.6% wall time).
