@@ -198,27 +198,32 @@ fallback aliases.
 
 Measured paired evidence (fresh caches, fixed settings; `stock` = upstream `fb3b84f3` + `allow_scratch`
 build `80c2a3cc`, `d1` = loop build at `LOOP_DEPTH=1`, `d2` = loop build at `LOOP_DEPTH=2`, `LOOP_MODE=think`,
-`LOOP_CD_OMEGA=0.15`):
+`LOOP_CD_OMEGA=0.15`). Multi-seed runs use task-clustered 95% bootstrap CIs (10,000 resamples over tasks):
 
-| Benchmark | stock | d1 | d2 | delta | 95% CI | McNemar p |
-|---|---|---|---|---|---|---|
-| GSM8K-100 non-thinking (greedy) | 100/100 | 100/100 | 100/100 | 0 | [0, 0] | 1.0 |
-| GSM8K-100 thinking (greedy) | 98/100 | 98/100 | 98/100 | 0 | [0, 0] | 1.0 |
-| GSM8K-300 thinking (greedy) | 291/300 | 291/300 | 295/300 | +1.33pp (stock -> d2) | [+0.33, +2.67] | 0.125 |
-| Agentic19 (greedy T=0, c=16) | 14/19 | 13/19 | 17/19 | +15.79pp (stock -> d2) | [-5.26, +36.84] | 0.375 |
-| Hard20 (3 seeds 42/43/44, c=4, 60 trials) | 52/60 | 18/20 (s42) | 51/60 | −1.67pp (stock -> d2) | [−10.0, +6.67] | 1.0 |
+**Multi-seed sampled public benchmarks (`seeds 42, 43, 44`, `T=1.0`, `top_p=1.0`, `top_k=56`, `effort=high`, `c=4`):**
+
+| Benchmark (trials) | `stock` | `d2` | Pass Δ (95% CI, McNemar p) | Tokens (95% CI) | Mean wall / task (Δ s, % 95% CI) | Cap hits |
+|---|---:|---:|---|---|---|---|
+| GSM8K-300 (300×3 = 900) | 880/900 (97.8%) | 882/900 (98.0%) | +0.22pp [−0.56, +1.11], p=0.80 | −24.3% [−29.9%, −18.4%] (reason −35.0%) | 14.69 s -> 15.85 s (+1.16 s, +7.9% [−0.6%, +17.0%]) | 2 -> 0 |
+| Hard20 / LCB v6 (20×3 = 60) | 52/60 (86.7%) | 51/60 (85.0%) | −1.67pp [−10.0, +6.67], p=1.00 | −31.0% [−43.3%, −16.3%] | 272.5 s -> 251.9 s (−20.5 s, −7.5% [−22.7%, +9.9%]) | 2 -> 0 |
+
+**Deterministic greedy benchmarks (`T=0`, single run):**
+
+| Benchmark (`n`, `c`) | `stock` | `d1` | `d2` | Pass Δ (95% CI, McNemar p) | Tokens (95% CI) | Mean wall / task (Δ s, % 95% CI) |
+|---|---:|---:|---:|---|---|---|
+| GSM8K-300 (`n=300`, `c=1`) | 291/300 | 291/300 | 295/300 | +1.33pp [+0.33, +2.67], p=0.125 | −13.1% [−16.0%, −10.4%] | 4.34 s -> 4.68 s (+0.34 s, +7.8% [+4.3%, +10.9%]) |
+| Agentic19 (`n=19`, `c=16`) | 14/19 | 13/19 | 17/19 | +15.8pp [−5.26, +36.84], p=0.375 | −55.5% [−71.9%, −25.5%] | 2536 s -> 1484 s (−1052 s, −41.5% [−50.6%, −29.6%]) |
+| GSM8K-100 NT / T (`n=100`, `c=1`) | 100/100 · 98/100 | 100/100 · 98/100 | 100/100 · 98/100 | 0pp [0, 0], p=1.00 | 0% · −12.9% | — |
 
 The depth-2 correctness gate passed 8/8 (prompt rows 63/64/65/127/128/2048, depth-2 non-thinking equality with
 depth 1, drafts on/off, fresh/resumed, thinking, concurrent, tool calls, cross-mode sf-disk cache). On sequential
-greedy GSM8K-300, `d1` is 300/300 byte-identical to `stock`; on concurrent `c=16` Agentic19, batch-composition
-float order causes a 1-task difference between `stock` and `d1`, so `d1` is not a substitute for an upstream
-baseline under concurrency. On 3-seed Hard20 (seeds 42/43/44, all 20 tasks complete per arm: `stock` `18/20`,
-`17/20`, `17/20` vs `d2` `19/20`, `16/20`, `16/20`), pass rate is statistically indistinguishable (2 wins / 3
-losses, task-clustered 95% CI `[−10.0, +6.67]`, McNemar `p=1.0`), while `d2` cuts mean completion tokens by
-**−31.0%** (`6188.0 -> 4271.5`, ratio `0.690`, 95% CI `[0.567, 0.837]` excluding 1.0), eliminates 32K cap hits
-(`2 -> 0`), and trims total task wall time by **−7.5%** (`4.541 h -> 4.199 h`, p95 lower on all 3 seeds).
-GSM8K-300 thinking is the only quality benchmark whose pass-rate 95% CI excludes 0; Agentic19 and 3-seed Hard20
-pass-rate intervals include 0 (quality-neutral within sample size, with large token reductions).
+greedy GSM8K-300 (`300/300`) and seed-42 Hard20 (`18/20`, `6557.25` tok), `d1` matches `stock`; on concurrent
+`c=16` Agentic19, batch-composition float order causes a 1-task difference between `stock` and `d1`, so `d1` is
+not a substitute for an upstream baseline under concurrency. Across both 3-seed sampled benchmarks, `d2` cuts
+tokens significantly (**−24.3%** on GSM8K-300 with **−35.0%** reasoning tokens; **−31.0%** on Hard20) and
+eliminates length cap hits (`2 -> 0` on both). In absolute wall time, short GSM8K problems add `+0.34 s`
+(sequential) to `+1.16 s` (`c=4`, CI includes 0), while longer coding and agentic workloads save `−20.5 s/task`
+on Hard20 (p95 lower on all 3 seeds) and `−1,052 s/task` (`−17.5 min`, **−41.5%**) on Agentic19.
 
 Alternating turn-based speed on `7c1e7245` vs `stock` (`80c2a3cc`, `PROMPT_CACHE_GIB=0`, `FROZEN_TIMING=1`,
 `DRAFTS=1`, `GRAPHS=1`, 2 cycles of `stock -> d1 -> d2`, 5 cold reps/turn non-thinking, 3 cold reps/turn greedy
