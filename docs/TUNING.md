@@ -196,7 +196,7 @@ fallback aliases.
 - `LORA_DECODE_BF16=1` (`TF_DS_LORA_DECODE_BF16=1`, handshake-verified) selects the engine's `bf16_t` decode LoRA
   kernels on both ranks (opt-in, not bit-exact with fp32); refused at depth 1 and forwarded to both ranks at depth 2.
 
-Measured single-seed paired evidence (fresh caches, fixed settings; `stock` = upstream `fb3b84f3` + `allow_scratch`
+Measured paired evidence (fresh caches, fixed settings; `stock` = upstream `fb3b84f3` + `allow_scratch`
 build `80c2a3cc`, `d1` = loop build at `LOOP_DEPTH=1`, `d2` = loop build at `LOOP_DEPTH=2`, `LOOP_MODE=think`,
 `LOOP_CD_OMEGA=0.15`):
 
@@ -206,17 +206,19 @@ build `80c2a3cc`, `d1` = loop build at `LOOP_DEPTH=1`, `d2` = loop build at `LOO
 | GSM8K-100 thinking (greedy) | 98/100 | 98/100 | 98/100 | 0 | [0, 0] | 1.0 |
 | GSM8K-300 thinking (greedy) | 291/300 | 291/300 | 295/300 | +1.33pp (stock -> d2) | [+0.33, +2.67] | 0.125 |
 | Agentic19 (greedy T=0, c=16) | 14/19 | 13/19 | 17/19 | +15.79pp (stock -> d2) | [-5.26, +36.84] | 0.375 |
-| Hard20 (seed 42, c=4, 20/20 matched) | 18/20 | 18/20 | 19/20 | +5.00pp (stock -> d2) | [0.0, +15.0] | 1.0 |
+| Hard20 (3 seeds 42/43/44, c=4, 60 trials) | 52/60 | 18/20 (s42) | 51/60 | −1.67pp (stock -> d2) | [−10.0, +6.67] | 1.0 |
 
 The depth-2 correctness gate passed 8/8 (prompt rows 63/64/65/127/128/2048, depth-2 non-thinking equality with
 depth 1, drafts on/off, fresh/resumed, thinking, concurrent, tool calls, cross-mode sf-disk cache). On sequential
 greedy GSM8K-300, `d1` is 300/300 byte-identical to `stock`; on concurrent `c=16` Agentic19, batch-composition
 float order causes a 1-task difference between `stock` and `d1`, so `d1` is not a substitute for an upstream
-baseline under concurrency. On Hard20 (all 20 tasks complete on `stock` `80c2a3cc`, `d1`, and `d2` on `7c1e7245`),
-`stock` and `d1` matched 18/20 (1 cap hit on `arc190_a`, mean `6557.25` tokens), while `d2` passed 19/20 (0 cap
-hits, +1 win on `abc391_e`, 0 losses, mean `4443.35` tokens, −32.2%, total task wall time `1.632 h -> 1.422 h`,
-−12.9%). GSM8K-300 thinking is the only benchmark whose 95% CI excludes 0; Agentic19 and Hard20 intervals include
-0 (inconclusive), and multi-seed public runs remain pending.
+baseline under concurrency. On 3-seed Hard20 (seeds 42/43/44, all 20 tasks complete per arm: `stock` `18/20`,
+`17/20`, `17/20` vs `d2` `19/20`, `16/20`, `16/20`), pass rate is statistically indistinguishable (2 wins / 3
+losses, task-clustered 95% CI `[−10.0, +6.67]`, McNemar `p=1.0`), while `d2` cuts mean completion tokens by
+**−31.0%** (`6188.0 -> 4271.5`, ratio `0.690`, 95% CI `[0.567, 0.837]` excluding 1.0), eliminates 32K cap hits
+(`2 -> 0`), and trims total task wall time by **−7.5%** (`4.541 h -> 4.199 h`, p95 lower on all 3 seeds).
+GSM8K-300 thinking is the only quality benchmark whose pass-rate 95% CI excludes 0; Agentic19 and 3-seed Hard20
+pass-rate intervals include 0 (quality-neutral within sample size, with large token reductions).
 
 Alternating turn-based speed on `7c1e7245` vs `stock` (`80c2a3cc`, `PROMPT_CACHE_GIB=0`, `FROZEN_TIMING=1`,
 `DRAFTS=1`, `GRAPHS=1`, 2 cycles of `stock -> d1 -> d2`, 5 cold reps/turn non-thinking, 3 cold reps/turn greedy
