@@ -169,37 +169,48 @@ are partly in the cache can reserve memory ahead of an earlier one, and then nei
 
 ## The loop adapter (depth 2)
 
-`LOOP_DEPTH` unset or `1` is stock: no adapter read and no loop token in the handshake or disk identity.
+`LOOP_DEPTH` unset or `1` runs the stock depth-1 path: no adapter files are read, no `loop=...` token is added to
+the handshake plan text, and greedy outputs match stock. Note that the binary itself bumps `frame_protocol` from
+`9` to `10` (so mixed-version pairs refuse at start) and domain-separates sf-disk prompt keys (`"stock"` vs
+`"loop"`) from pre-upgrade untagged keys so stale states are never cross-resumed.
+
 `LOOP_DEPTH=2` runs the R5-A recurrent-depth path (prefill and decode) and needs `LOOP_ADAPTER=<export dir>`
 or `LOOP_ZERO=1` for the zero-entry schedule. Both ranks must agree on the loop settings and run a two-rank
-pair. The settings in `serve.conf` forward the engine's `LOOP_*` names; the engine also accepts the
-`TF_DS_LOOP_ADAPTER`, `TF_DS_LOOP_ZERO`, `TF_DS_LOOP_CD_OMEGA` and `TF_DS_LOOP_CD_REF` aliases, and
-`LOOP_MODE` is exported as `TF_DS_LOOP_MODE`.
+pair. `serve.conf` forwards the engine's `LOOP_*` names; the engine also accepts the `TF_DS_LOOP_DEPTH`,
+`TF_DS_DEPTH`, `DSV41_LOOP_DEPTH`, `LOOP_DIR`, `TF_DS_LOOP_ADAPTER`, `DSV41_LOOP_DIR`, `TF_DS_LOOP_ZERO`,
+`DSV41_LOOP_ZERO`, `TF_DS_LOOP_CD_OMEGA`, `DSV41_LOOP_CD_OMEGA`, `TF_DS_LOOP_CD_REF`, and `DSV41_LOOP_CD_REF`
+aliases, while `LOOP_MODE` and `LORA_FP32` are exported as `TF_DS_LOOP_MODE` (lowercased) and `TF_DS_LORA_FP32`.
 
 - `LOOP_MODE` chooses the per-request policy: empty/always runs every request at depth 2, off never does,
   think runs only while a thinking request's think block is open, effort_think runs that only at high/xhigh/max
-  effort, and auto/effort choose always/off from thinking and effort.
-- `LOOP_CD_OMEGA` (`0.3` in the reference) and `LOOP_CD_REF` (`prev` or `first`) enable LoopCD-Hidden for
-  the depth-2 coda; any nonzero omega or explicit ref is refused at depth 1.
-- `LORA_FP32=1` keeps the fp32 loop kernels (the reference arithmetic). Empty/0 is the hybrid: prompt chunks
-  of at least 64 rows use fused BF16 hipBLAS GEMMs and decode windows use fp32 loop kernels, measured 6-8%
-  faster there on gfx1151.
-- `TF_DS_LORA_DECODE_BF16=1` selects the engine's `bf16_t` decode LoRA kernels. It is read directly from the
-  environment by the engine, but `serve_lib.sh` does not forward it yet, so it is not a `serve.conf` key.
+  effort, and auto/effort choose always/off from thinking and effort. Under `LOOP_MODE=think` on a depth-2
+  model, stock (`T=1`) requests do not write to sf-disk (preserving cross-mode safety without storing partial
+  non-loop snapshots in the shared tier).
+- `LOOP_CD_OMEGA` (`0.3` in the reference; `0.15` in the measured runs below) and `LOOP_CD_REF` (`prev` or
+  `first`) enable LoopCD-Hidden for the depth-2 coda; any nonzero omega or explicit ref is refused at depth 1.
+- `LORA_FP32=1` keeps the fp32 loop kernels (the reference arithmetic). Empty/0 is the hybrid (not bit-exact with
+  fp32): prompt chunks of at least 64 rows use fused BF16 hipBLAS GEMMs and decode windows use fp32 loop kernels,
+  measured 6-8% faster there on gfx1151.
+- `TF_DS_LORA_DECODE_BF16=1` selects the engine's `bf16_t` decode LoRA kernels on both ranks (opt-in, not
+  bit-exact with fp32); refused at depth 1 and forwarded to both ranks at depth 2.
 
-Measured evidence (OpenEvals-style paired reports, fresh caches, fixed sampling; arms: `stock` = upstream
-`80c2a3cc`, `d1` = the loop build at `LOOP_DEPTH=1`, `d2` = the loop build at `LOOP_DEPTH=2`):
+Measured single-seed paired evidence (fresh caches, fixed settings; `stock` = upstream `fb3b84f3` + `allow_scratch`
+build `80c2a3cc`, `d1` = loop build at `LOOP_DEPTH=1`, `d2` = loop build at `LOOP_DEPTH=2`, `LOOP_MODE=think`,
+`LOOP_CD_OMEGA=0.15`):
 
-| Benchmark | stock | d1 | d2 | stock -> d2 | 95% CI | McNemar p |
+| Benchmark | stock | d1 | d2 | delta | 95% CI | McNemar p |
 |---|---|---|---|---|---|---|
-| GSM8K-100 non-thinking | 100/100 | 100/100 | 100/100 | 0 | [0, 0] | 1.0 |
-| GSM8K-100 thinking | 98/100 | 98/100 | 98/100 | 0 | [0, 0] | 1.0 |
-| GSM8K-300 thinking | 291/300 | 291/300 | 295/300 | +1.33pp | [+0.33, +2.67] | 0.125 |
-| Agentic19 | 14/19 | 13/19 | 17/19 | +15.79pp | [-5.26, +36.84] | 0.375 |
-| Hard20 | not run | 17/18 | 18/18 | +5.56pp (d1 -> d2) | [0, +16.67] | 1.0 |
+| GSM8K-100 non-thinking (greedy) | 100/100 | 100/100 | 100/100 | 0 | [0, 0] | 1.0 |
+| GSM8K-100 thinking (greedy) | 98/100 | 98/100 | 98/100 | 0 | [0, 0] | 1.0 |
+| GSM8K-300 thinking (greedy) | 291/300 | 291/300 | 295/300 | +1.33pp (stock -> d2) | [+0.33, +2.67] | 0.125 |
+| Agentic19 (greedy T=0, c=16) | 14/19 | 13/19 | 17/19 | +15.79pp (stock -> d2) | [-5.26, +36.84] | 0.375 |
+| Hard20 (seed 42, c=4, 18/20 matched) | not run | 17/18 (18/20 all) | 18/18 (2/20 incomplete) | +5.56pp (d1 -> d2) | [0, +16.67] | 1.0 |
 
-The depth-2 correctness gate passed 8/8 (prompt rows, depth-2 non-thinking equality with depth 1, drafts on/off,
-fresh/resumed, thinking, concurrent, tool calls, cross-mode cache). On GSM8K the flag-off arm is byte-identical to
-stock; on Agentic19 it is not (one task), so flag-off is not a substitute for the upstream baseline. GSM8K-300
-thinking is the only benchmark whose 95% CI excludes 0 (a small gain, 4 discordant pairs, McNemar p=0.125); the
-Agentic19 and Hard20 intervals include 0 and are inconclusive. Hard20 has no upstream arm.
+The depth-2 correctness gate passed 8/8 (prompt rows 63/64/65/127/128/2048, depth-2 non-thinking equality with
+depth 1, drafts on/off, fresh/resumed, thinking, concurrent, tool calls, cross-mode sf-disk cache). On sequential
+greedy GSM8K-300, `d1` is 300/300 byte-identical to `stock`; on concurrent `c=16` Agentic19, batch-composition
+float order causes a 1-task difference between `stock` and `d1`, so `d1` is not a substitute for an upstream
+baseline under concurrency. On Hard20, two ARC tasks (`arc190_a`, `arc195_c`) did not complete on `d2`; over the
+18 matched tasks, mean completion tokens dropped from `4772.0` (`d1`) to `2946.7` (`d2`, −38.3%). GSM8K-300
+thinking is the only benchmark whose 95% CI excludes 0; Agentic19 and Hard20 intervals include 0 (inconclusive),
+and multi-seed public runs with published raw outputs remain pending.

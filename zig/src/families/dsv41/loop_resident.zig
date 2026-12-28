@@ -485,7 +485,7 @@ pub const Visit = struct {
     turn: bool,
 };
 
-/// The reference schedule: the prelude, the core on pass 0, the core on pass 1 (its own window rings and, for r5a
+/// The reference schedule: prelude, core pass 0, core pass 1 (own window rings and r5a LoRA), then coda.
 pub const VisitIter = struct {
     mode: Mode,
     core: [2]u32,

@@ -743,7 +743,7 @@ const Refusal = enum {
     }
 };
 
-/// A kept state's mode: a loop-capable model resumes only a state saved by the same mode .
+/// A kept state's mode: a loop-capable model resumes only a state saved by the same mode.
 fn keptModeRefusal(loop_capable: bool, want_pass1: bool, sn: *const Snap) ?Refusal {
     if (!loop_capable or sn.has_pass1 == want_pass1) return null;
     return if (want_pass1) .stock_state else .loop_state;

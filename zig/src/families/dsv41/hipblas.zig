@@ -106,14 +106,14 @@ pub const Blas = struct {
         try check(b.api.hipblasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), r_16bf, @intCast(k), @ptrFromInt(x), r_16bf, @intCast(ldx), &beta, @ptrFromInt(out), r_32f, @intCast(ldo), compute_32f, gemm_default), "hipblasGemmEx");
     }
 
-    /// `gemmBf16` into a bf16 output: out [rows, n] bf16 = x [rows, k] bf16 . w^T , or out + that when `accumulate` .
+    /// `gemmBf16` into a bf16 output: out [rows, n] bf16 = x [rows, k] bf16 . w^T (accumulating if set).
     pub fn gemmBf16OutBf16(b: *const Blas, w: u64, x: u64, ldx: usize, out: u64, ldo: usize, rows: usize, k: usize, n: usize, accumulate: bool) Error!void {
         const one: f32 = 1;
         const beta: f32 = if (accumulate) 1 else 0;
         try check(b.api.hipblasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), r_16bf, @intCast(k), @ptrFromInt(x), r_16bf, @intCast(ldx), &beta, @ptrFromInt(out), r_16bf, @intCast(ldo), compute_32f, gemm_default), "hipblasGemmEx");
     }
 
-    /// `batch` GEMMs (bf16 in and out, fp32 compute): out_i [rows, n] bf16 (rows ldo apart
+    /// Strided-batched bf16 GEMMs (fp32 compute): out_i [rows, n] bf16 = x_i . w_i^T (accumulating if set).
     pub fn gemmBf16StridedBatched(b: *const Blas, w: u64, stride_w: usize, x: u64, ldx: usize, stride_x: usize, out: u64, ldo: usize, stride_out: usize, rows: usize, k: usize, n: usize, batch: usize, accumulate: bool) Error!void {
         const one: f32 = 1;
         const beta: f32 = if (accumulate) 1 else 0;

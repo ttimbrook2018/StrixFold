@@ -6,7 +6,7 @@ const weights = @import("weights.zig");
 /// A device LoRA pair, this rank's slice: f32 A [k, 16], B [16, n].
 pub const Pair = struct { a: u64, b: u64, k: u32, n: u32 };
 
-/// The fused BF16 operands of one layer: transposed A^T [n_cols, k] and pre-scaled B^T [n, rank] bf16 .
+/// The fused BF16 operands of one layer: transposed A^T [n_cols, k] and pre-scaled B^T [n, rank] bf16.
 pub const Fused = struct {
     in_a: u64 = 0,
     wq_a_b: u64 = 0,
@@ -62,7 +62,7 @@ pub const Ctx = struct {
     sh_cnt_g: u64 = 0,
     sh_cnt_u: u64 = 0,
     sh_cnt_d: u64 = 0,
-    /// true: the fused BF16 path ; false: fp32 operands and kernels .
+    /// true: the fused BF16 path; false: fp32 operands and kernels.
     fused: bool = false,
     /// true: decode windows read the bf16_t operands (TF_DS_LORA_DECODE_BF16=1); default false (fp32_t decode).
     decode_bf16: bool = false,

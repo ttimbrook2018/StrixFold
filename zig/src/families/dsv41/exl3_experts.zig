@@ -596,7 +596,7 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeS
     for (&ls, fs) |*l, f| try gpu.launch.launch(f, l.cfg, s, &l.args);
 }
 
-/// `decode` with the combine's `add` (fp32 [R, D]
+/// `decode` with an optional fp32 [R, D] `add` in down-combine and optional `store_y` toggle.
 pub fn decodeOpts(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64, store_y: bool) !void {
     const r_fused = range(@min(ex.k2_gu[0], ex.k2_d[0]), @max(ex.k2_gu[1], ex.k2_d[1]));
     if (sc.fused_ctl != 0) if (k.cp_fused[r_fused]) |kf| {
