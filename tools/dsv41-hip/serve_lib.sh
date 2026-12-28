@@ -22,7 +22,8 @@ serve_load() {
   LOOP_CD_OMEGA=${LOOP_CD_OMEGA:-} LOOP_CD_REF=${LOOP_CD_REF:-} LOOP_MODE=${LOOP_MODE:-} LORA_FP32=${LORA_FP32:-}
   TF_DS_LORA_DECODE_BF16=${TF_DS_LORA_DECODE_BF16:-}
   # in this order: a path may name one expanded before it ($BUNDLE)
-  for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT LOOP_ADAPTER; do eval "$v=\"${!v}\""; done
+  for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT; do eval "$v=\"${!v}\""; done
+  [ -n "$LOOP_ADAPTER" ] && eval "LOOP_ADAPTER=\"$LOOP_ADAPTER\""
   case ${LOOP_DEPTH:-1} in 1|2) ;; *) die "LOOP_DEPTH must be 1 (stock) or 2 (the R5-A loop path), not $LOOP_DEPTH";; esac
   case ${LOOP_ZERO:-0} in 0|1) ;; *) die "LOOP_ZERO must be 0 or 1, not $LOOP_ZERO";; esac
   if [ -n "$LOOP_CD_OMEGA" ]; then
