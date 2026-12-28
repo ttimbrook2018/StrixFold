@@ -334,6 +334,13 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     }) });
     host_test.dependOn(&rank1.step);
     host_test.dependOn(noNvidia(b, rank1));
+    // the open-connection emergency exit: raw-exit engines skip a held atexit handler; others keep libc semantics
+    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/src/server/leave.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .link_libc = true,
+    }) })).step);
     // the server's way out after hipBLAS was opened and closed (no device): its status and its C stdio line arrive
     const exit_check = b.addExecutable(.{ .name = "tf-dsv41-exit-check", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_hip/exit_check.zig"),
