@@ -967,8 +967,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
-    // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2, true);
+    // the prefetch behind wo_b (8 MiB): ffn mix, router, and shared expert (Layer.shared or grouped trellises)
+    const ranges = woPrefetchRanges(lay, c);
+    try rd.prefetch(e, &ranges, prefetch_budget / 2, true);
 }
 
 /// A compressed layer's kv source (compressor latent, indexer keys) rotated and stored to the FP4 caches, on e's stream
@@ -1058,6 +1059,20 @@ const prefetch_budget: u64 = 16 << 20;
 /// An mHC mix's weights hc_*_fn: fp32 [24, hc * d].
 fn hcFnBytes(c: anytype) u64 {
     return 24 * @as(u64, c.hc) * c.hidden * 4;
+}
+
+/// wo_b prefetch ranges: ffn mix, router, and shared expert (Layer.shared w1/w3/w2 when present, else grouped).
+fn woPrefetchRanges(lay: weights.Layer, c: anytype) [5][2]u64 {
+    const sg = if (lay.shared) |sf| linearBytes(sf.w1) else lay.experts.shared_gate;
+    const su = if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
+    const sd = if (lay.shared) |sf| linearBytes(sf.w2) else lay.experts.shared_down;
+    return .{
+        .{ lay.hc_ffn[0], hcFnBytes(c) },
+        .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 },
+        sg,
+        su,
+        sd,
+    };
 }
 
 /// A round's GPU time by phase (tf-dsv41-lanes --profile 2): a timing event on the main stream at each phase's end,
@@ -1741,4 +1756,33 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     try std.testing.expectError(error.CollectiveFailed, rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 9)));
     try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @intFromEnum(coll.Reason.device_fault) } });
     try std.testing.expect(rd.pf_pending == null);
+}
+
+test "the wo_b prefetch reads a shared-alone layer's own w1/w3/w2, and the grouped experts' shared trellises otherwise" {
+    const c = .{ .hc = 4, .hidden = 128, .experts = 8 };
+    const exl3_w1 = weights.Linear{ .words = 0x4100, .suh = 0, .svh = 0, .k = 128, .n = 64, .k2 = 6 };
+    const exl3_w3 = weights.Linear{ .words = 0x4200, .suh = 0, .svh = 0, .k = 128, .n = 64, .k2 = 4 };
+    const dense_w2 = weights.Linear{ .words = 0, .suh = 0, .svh = 0, .k = 64, .n = 128, .k2 = 0, .dense = 0x4300 };
+    // grouped-expert layer: no Layer.shared
+    var lay = std.mem.zeroes(weights.Layer);
+    lay.hc_ffn = .{ 0x1000, 0, 0 };
+    lay.gate_w = 0x2000;
+    lay.experts.shared_gate = .{ 0x3000, 0x100 };
+    lay.experts.shared_up = .{ 0x3100, 0x100 };
+    lay.experts.shared_down = .{ 0x3200, 0x100 };
+    const r = woPrefetchRanges(lay, c);
+    try std.testing.expectEqualSlices(u64, &r[0], &.{ 0x1000, 24 * 4 * 128 * 4 });
+    try std.testing.expectEqualSlices(u64, &r[1], &.{ 0x2000, 8 * 128 * 2 });
+    try std.testing.expectEqualSlices(u64, &r[2], &.{ 0x3000, 0x100 });
+    try std.testing.expectEqualSlices(u64, &r[3], &.{ 0x3100, 0x100 });
+    try std.testing.expectEqualSlices(u64, &r[4], &.{ 0x3200, 0x100 });
+    // shared-alone layer: Layer.shared set (grouped trellises zeroed as in weights.zig)
+    lay.experts.shared_gate = .{ 0, 0 };
+    lay.experts.shared_up = .{ 0, 0 };
+    lay.experts.shared_down = .{ 0, 0 };
+    lay.shared = .{ .w1 = exl3_w1, .w3 = exl3_w3, .w2 = dense_w2 };
+    const r2 = woPrefetchRanges(lay, c);
+    try std.testing.expectEqualSlices(u64, &r2[2], &.{ 0x4100, 128 * 64 * 6 / 16 });
+    try std.testing.expectEqualSlices(u64, &r2[3], &.{ 0x4200, 128 * 64 * 4 / 16 });
+    try std.testing.expectEqualSlices(u64, &r2[4], &.{ 0x4300, 64 * 128 * 2 });
 }
