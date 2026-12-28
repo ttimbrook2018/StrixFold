@@ -102,7 +102,7 @@ for k in ("deploy", "kit_manifest_sha256", "config_sha256"):
 # the transport by name: one config hash already says so, but a mixed pair (one rank's TF_COLL_KIND tcp proxy or
 # host, the other's rdma) is named here before any rank starts, and the engines' handshake refuses it too (kind=)
 ea, eb = a["env"], b["env"]
-for k in ("TF_COLL_KIND", "TF_TP_STRIPE", "TF_RDMA_DEVICES", "TF_RDMA_IFNAME", "TF_RDMA_GID_INDEX"):
+for k in ("TF_COLL_KIND", "TF_TP_STRIPE", "TF_RDMA_DEVICES", "TF_RDMA_IFNAME", "TF_RDMA_GID_INDEX", "TF_DS_ROCM_ROOT_HASH"):
     if ea.get(k) != eb.get(k):
         sys.exit(f"the ranks differ in {k}: rank 0 {ea.get(k, '(unset)')}, rank 1 {eb.get(k, '(unset)')}"
                  + (" (a tcp/rdma mixed pair)" if k == "TF_COLL_KIND" else ""))

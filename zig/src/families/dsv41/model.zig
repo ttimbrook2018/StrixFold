@@ -903,8 +903,14 @@ pub const Model = struct {
             .engram_pipe = m.engram_pipe,
             .reply_states = o.reply_states,
             .head_argmax = m.head_argmax,
+            .rocm_root = rocmRootId(),
         });
         return id;
+    }
+
+    fn rocmRootId() []const u8 {
+        const w = launchId("TF_DS_ROCM_ROOT_HASH");
+        return if (std.mem.eql(u8, w, "-")) "" else w;
     }
 
     /// TF_DS_HC_INLINE into tri_hc.inline_mix, before identity puts it in the plan text: the one value the rounds run.
@@ -938,7 +944,8 @@ pub const Model = struct {
         engram_pipe: bool = false,
         moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC: " prefill_moe_atomic=1" when on (opt-in, default off; not run-to-run deterministic)
         reply_states: bool = false, // TF_DS_REPLY_STATES: " reply_states=1" before head_argmax, only when on
-        head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" last, only when not the default
+        head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" when not default
+        rocm_root: []const u8 = "", // TF_DS_ROCM_ROOT_HASH: " rocm_root=<16 hex>" when ROCM_PATH is set
     };
 
     pub const plan_text_max = 640; // the longest planText, every optional setting in it
@@ -959,7 +966,7 @@ pub const Model = struct {
             .off => " head_argmax=0",
             .check => " head_argmax=check",
         };
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -968,6 +975,7 @@ pub const Model = struct {
             p.index_rows.suffix(), mk_tok, if (p.engram_pipe) " engram_pipe=1" else "", if (p.moe_atomic) " prefill_moe_atomic=1" else "",
             if (p.reply_states) " reply_states=1" else "",
             ha,
+            if (p.rocm_root.len > 0) " rocm_root=" else "", p.rocm_root,
         });
     }
 
@@ -2312,4 +2320,17 @@ test "split index rows leave the original plan intact when off and isolate both 
     const matom = try Model.planText(&b, p);
     try std.testing.expect(std.mem.endsWith(u8, matom, " prefill_moe_atomic=1"));
     _ = engram_prefetch;
+}
+
+test "TF_DS_ROCM_ROOT_HASH enters planText only when set, keeping default stock identity unchanged" {
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false };
+    var a: [Model.plan_text_max]u8 = undefined;
+    var b: [Model.plan_text_max]u8 = undefined;
+    const off = try Model.planText(&a, p);
+    try std.testing.expect(std.mem.indexOf(u8, off, "rocm_root=") == null);
+    p.rocm_root = "0123456789abcdef";
+    const on = try Model.planText(&b, p);
+    try std.testing.expect(std.mem.endsWith(u8, on, " rocm_root=0123456789abcdef"));
 }
