@@ -101,7 +101,7 @@ def lora_a(x_bits, a):
 
 
 def lora_b_delta(t, b, scale, chunk=64):
-    """Reference LoRA B local BF16 deltas in row-major [rows, groups, n] layout."""
+    """Reference LoRA B local BF16 deltas; exact FMA per step to match the kernel's __fmaf_rn."""
     groups, rows, rank = t.shape
     n = b.shape[2]
     delta = np.empty((rows, groups, n), dtype=np.uint16)
@@ -110,8 +110,9 @@ def lora_b_delta(t, b, scale, chunk=64):
             end = min(rows, start + chunk)
             acc = np.zeros((end - start, n), dtype=np.float32)
             for i in range(rank):
-                acc += (t[g, start:end, i][:, None] * b[g, i, None, :]).astype(np.float32)
-            v = (acc * np.float32(scale)).astype(np.float32)
+                prod = t[g, start:end, i][:, None].astype(np.float64) * b[g, i, None, :].astype(np.float64)
+                acc = (prod + acc.astype(np.float64)).astype(np.float32)
+            v = (acc.astype(np.float64) * np.float64(scale)).astype(np.float32)
             delta[start:end, g, :] = bf16_bits(v)
     return delta
 

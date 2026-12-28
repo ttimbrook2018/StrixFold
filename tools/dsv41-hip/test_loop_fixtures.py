@@ -18,15 +18,15 @@ import gen_pr7_loopcd_fixtures as pr7  # noqa: E402
 
 # Pinned from the verified-correct fixtures (numpy 2.3.5); every case must reproduce its file byte-for-byte.
 PINNED = {
-    "col_prefill": "715eab932e026104ef00f07e650d4f2f8e7101d1a8c11e92a00244874b8585d5",
+    "col_prefill": "2f724601d00ef6106e8101b1e1079fc30f3b09c7b5ebdf94e716bdc81663e6d3",
     "entry_prefill": "d46f8960886e86522ce0c674085dd0fe297a9815422ff2877fe8e234d0a9ab0a",
     "entry_t1": "768aa63e4a52ddb6826f0d185f08e4b984bda671ad0a645eaee87f053c504c47",
     "loopcd_prefill": "7879334841c5a0edc14015728a3e1057ea91408c268c73bc17f3ec0420f1febe",
     "loopcd_t1": "968cc854d21132fe5798c757b3a67a31e393c747572ef96497dbfe2041318b19",
     "rep_prefill": "71229483c52e5f68e40db686307fc663f1f0e22280d7d697df2a87f3fccbbcaa",
-    "w2_prefill": "7e349037dc05b7e5f543186921920a02255f0a6dd3f94a3466285048d7f7dd76",
+    "w2_prefill": "6027f7cf73f4b8054805d11c8b10ddf6695329d1d60bed62776960e26254796b",
     "woa_prefill": "751445b4e88349aaf2b75a120f41e6a903a4b824684b01284297d8e703eadd1f",
-    "wob_prefill": "4042e8832ee0101734b19221cbdf30e34f398084bb9fd004bf7de1e035785518",
+    "wob_prefill": "284750ad875324756f7f5f954f7d6d7db41e274778bfb16a64c761194330bd5c",
 }
 
 PR3_CASES = (
