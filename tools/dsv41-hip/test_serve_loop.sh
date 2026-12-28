@@ -96,8 +96,13 @@ check "depth 1 LOOP_MODE refused" 1 '.*LOOP_MODE needs LOOP_DEPTH=2.*' 'ENV .*' 
 check "depth 1 LORA_FP32=1 refused" 1 '.*LORA_FP32=1 needs LOOP_DEPTH=2.*' 'ENV .*' 0 LOOP_DEPTH=1 LORA_FP32=1
 check "depth 1 TF_DS_LORA_DECODE_BF16=1 refused" 1 '.*TF_DS_LORA_DECODE_BF16=1 needs LOOP_DEPTH=2.*' 'ENV .*' 0 LOOP_DEPTH=1 TF_DS_LORA_DECODE_BF16=1
 check "depth 1 LORA_FP32=0 (the default) allowed" 0 'ENV TF_DS_LORA_FP32=0' '' 0 LOOP_DEPTH=1 LORA_FP32=0
+check "depth 1 TF_DS_LORA_DECODE_BF16=0 allowed" 0 'ENV TF_DS_LORA_DECODE_BF16=0' '' 0 LOOP_DEPTH=1 TF_DS_LORA_DECODE_BF16=0
 check "depth 2 LOOP_MODE reaches rank 0" 0 'ENV TF_DS_LOOP_MODE=think' '' 0 LOOP_DEPTH=2 LOOP_ADAPTER=/tmp/adapter LOOP_MODE=think
+check "depth 2 mixed-case LOOP_MODE normalizes to lowercase" 0 'ENV TF_DS_LOOP_MODE=think' '' 0 LOOP_DEPTH=2 LOOP_ADAPTER=/tmp/adapter LOOP_MODE=Think
 check "depth 2 LORA_FP32=1 reaches rank 0" 0 'ENV TF_DS_LORA_FP32=1' '' 0 LOOP_DEPTH=2 LOOP_ADAPTER=/tmp/adapter LORA_FP32=1
+check "depth 2 TF_DS_LORA_DECODE_BF16=1 reaches rank 0" 0 'ENV TF_DS_LORA_DECODE_BF16=1' '' 0 LOOP_DEPTH=2 LOOP_ADAPTER=/tmp/adapter TF_DS_LORA_DECODE_BF16=1
+check "depth 2 TF_DS_LORA_DECODE_BF16=1 reaches rank 1" 0 'ENV TF_DS_LORA_DECODE_BF16=1' '' 1 LOOP_DEPTH=2 LOOP_ADAPTER=/tmp/adapter TF_DS_LORA_DECODE_BF16=1
+check "bad TF_DS_LORA_DECODE_BF16 refused" 1 '.*TF_DS_LORA_DECODE_BF16 must be 0 or 1.*' 'ENV .*' 0 LOOP_DEPTH=2 LOOP_ADAPTER=/tmp/adapter TF_DS_LORA_DECODE_BF16=yes
 check "bad depth refused" 1 '.*LOOP_DEPTH must be 1 .* or 2 .*' 'ENV .*' 0 LOOP_DEPTH=3
 check "bad zero flag refused" 1 '.*LOOP_ZERO must be 0 or 1.*' 'ENV .*' 0 LOOP_ZERO=yes
 check "nan omega refused" 1 '.*LOOP_CD_OMEGA must be a finite number.*' 'ENV .*' 0 LOOP_DEPTH=2 LOOP_CD_OMEGA=nan

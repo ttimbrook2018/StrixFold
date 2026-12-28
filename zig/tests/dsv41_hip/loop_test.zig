@@ -54,7 +54,7 @@ pub fn main(init: std.process.Init) !u8 {
     var e: Env = .{ .gpa = gpa, .io = io, .d = &d, .s = s, .k = k, .xk = xk };
     var r: Receipt = .{ .gpa = gpa };
     const fixtures = fixturesPresent(gpa, io);
-    if (!fixtures) std.debug.print("loop fixtures absent: skipping fixture-backed cases; running synthetic lora_f32 only\n", .{});
+    if (!fixtures) std.debug.print("loop fixtures absent: skipping fixture-backed cases; running synthetic lora_f32 and prompt_add only\n", .{});
     if (fixtures) {
         const manifest_case: Case = .{ .name = "pr3_cases", .rows = 0, .kind = .entry };
         try r.run("fixture_manifest", verifyManifest, .{ &e, manifest_case });
@@ -88,7 +88,11 @@ pub fn main(init: std.process.Init) !u8 {
         for (cases) |c| {
             switch (c.kind) {
                 .entry => try r.run(c.name, checkEntry, .{ &e, c }),
-                .entry_fast => try r.run(c.name, checkEntryFast, .{ &e, c }),
+                .entry_fast => {
+                    var nb: [32]u8 = undefined;
+                    const label = try std.fmt.bufPrint(&nb, "entry_fast_{s}", .{c.name["entry_".len..]});
+                    try r.run(label, checkEntryFast, .{ &e, c });
+                },
                 .lora => try r.run(c.name, checkLora, .{ &e, c }),
                 .woa => try r.run(c.name, checkWoa, .{ &e, c }),
                 .row_local => try r.run(c.name, checkRowLocal, .{ &e, c }),

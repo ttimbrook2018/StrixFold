@@ -981,14 +981,15 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     if (lora) |l| if (l.wo_b.a != 0 or l.fused.wo_b.a != 0) try prompt.loopWoB(e, ch, lx, l, rd.u, uw, rd.attnOut(e), c.hidden, R);
-    // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert (all three projections fit).
+    // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert (LoRA uses full budget).
     const sg = if (lora) |l| linearBytes(l.sh_gate) else if (lay.shared) |sf| linearBytes(sf.w1) else lay.experts.shared_gate;
     const su = if (lora) |l| linearBytes(l.sh_up) else if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
     const sd = if (lora) |l| linearBytes(l.sh_down) else if (lay.shared) |sf| linearBytes(sf.w2) else lay.experts.shared_down;
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sg, su, sd }, prefetch_budget, true);
+    const wo_budget = if (lora != null) prefetch_budget else prefetch_budget / 2;
+    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sg, su, sd }, wo_budget, true);
 }
 
-/// A compressed layer's kv source work: the compressor's latent (ratio 1: its RMSNorm
+/// A compressed layer's kv source work: compressor latent (RMSNorm / pair sum) and indexer keys to FP4 caches.
 fn compressKv(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, gz: u64, lay: weights.Layer, li: usize, rope: prompt.Rope) !void {
     const c = e.c;
     const t = e.t;
@@ -1058,7 +1059,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lo: ?*const lo
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
     } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
-    // the prefetch behind the experts: the next visit's attention mix and input linears , after the last layer the head
+    // the prefetch behind the experts: the next visit's attention mix and input linears, or the head after last layer
     if (next) |ni| {
         const nx = e.w.layers[ni];
         if (nx.engram_wkv) |ew| {

@@ -70,7 +70,7 @@ const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
 
-/// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 fill_chunk's read-ahead plan
+/// lanes.zig frame protocol (2..7 pre-loop, 8 head mode, 9 want, 10 loop schedule and fill_begin mode).
 pub const frame_protocol = 10;
 
 /// The prompt chunk buffers' rows: one of `prefill_chunk`, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
@@ -722,7 +722,7 @@ pub const Model = struct {
                 .world = o.world,
                 .streams = o.streams,
                 .ring_bytes = m.eng.ringBytes(),
-                .anchor_rows = chunk_rows,
+                .anchor_rows = caps[0],
                 .cd_omega = m.loop.cd_omega,
                 .cd_ref = m.loop.cd_ref,
                 .fused = loop_lora.fusedFromEnv(),
@@ -1139,7 +1139,7 @@ pub const Model = struct {
         return m.eh != null and m.eh.?.ahead_start == start and m.eh.?.ahead_n == n;
     }
 
-    /// A kept prompt state's own bytes (the prompt cache's snapshots
+    /// A kept prompt state's own bytes (ring buffers, loop slot rings, and raw KV/score rows).
     pub fn snapBytes(m: *const Model) usize {
         const pb = prompt.raw_rows * m.eng.c.head_dim * 4;
         var n: usize = m.rings.len * m.eng.ringBytes();
@@ -1533,7 +1533,7 @@ pub const Model = struct {
         std.mem.swap(u64, &ch.h, &ch.h_alt);
     }
 
-    /// A depth-2 prompt chunk: Kalibrated's visit schedule (prelude, core pass 0, the turn, core pass 1
+    /// A depth-2 prompt chunk: prelude, core pass 0, loop turn, core pass 1, and coda.
     fn fillLoopWhole(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
         const e = &m.eng;
         const c = e.c;

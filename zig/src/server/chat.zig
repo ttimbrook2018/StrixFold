@@ -266,16 +266,19 @@ fn isLowEffort(effort: ?[]const u8) bool {
     return std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "medium");
 }
 
-/// The per-request loop policy (stream.LoopPolicy: 0 always, 1 off
+/// The per-request loop policy (stream.LoopPolicy: 0 always, 1 off, 2 think_only).
 fn resolveLoopPolicy(thinking: bool, effort: ?[]const u8) u8 {
     const raw = std.c.getenv("TF_DS_LOOP_MODE") orelse return 0;
-    const mode = std.mem.span(raw);
-    if (mode.len == 0 or std.mem.eql(u8, mode, "always")) return 0;
-    if (std.mem.eql(u8, mode, "off")) return 1;
-    if (std.mem.eql(u8, mode, "auto")) return if (!thinking or isLowEffort(effort)) 1 else 0;
-    if (std.mem.eql(u8, mode, "effort")) return if (thinking and isHighEffort(effort)) 0 else 1;
-    if (std.mem.eql(u8, mode, "think")) return if (!thinking or isLowEffort(effort)) 1 else 2;
-    if (std.mem.eql(u8, mode, "effort_think")) return if (thinking and isHighEffort(effort)) 2 else 1;
+    return resolveLoopPolicyFor(std.mem.span(raw), thinking, effort);
+}
+
+fn resolveLoopPolicyFor(mode: []const u8, thinking: bool, effort: ?[]const u8) u8 {
+    if (mode.len == 0 or std.ascii.eqlIgnoreCase(mode, "always")) return 0;
+    if (std.ascii.eqlIgnoreCase(mode, "off")) return 1;
+    if (std.ascii.eqlIgnoreCase(mode, "auto")) return if (!thinking or isLowEffort(effort)) 1 else 0;
+    if (std.ascii.eqlIgnoreCase(mode, "effort")) return if (thinking and isHighEffort(effort)) 0 else 1;
+    if (std.ascii.eqlIgnoreCase(mode, "think")) return if (!thinking or isLowEffort(effort)) 1 else 2;
+    if (std.ascii.eqlIgnoreCase(mode, "effort_think")) return if (thinking and isHighEffort(effort)) 2 else 1;
     return 0;
 }
 
@@ -752,4 +755,12 @@ pub fn tokenSha(tokens: []const u32) [12]u8 {
     const hex = std.fmt.bytesToHex(d[0..6].*, .lower);
     @memcpy(&out, &hex);
     return out;
+}
+
+test "resolveLoopPolicyFor matches modes case-insensitively" {
+    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicyFor("Think", true, "high"));
+    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicyFor("Think", false, null));
+    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicyFor("OFF", true, "high"));
+    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicyFor("Effort_Think", true, "high"));
+    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicyFor("Effort_Think", true, "low"));
 }

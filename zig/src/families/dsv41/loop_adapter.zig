@@ -28,11 +28,11 @@ pub const Options = struct {
     }
 
     pub fn parse(ctx: anytype) !Options {
-        const depth_raw = first(ctx, "LOOP_DEPTH", "TF_DS_DEPTH", "DSV41_LOOP_DEPTH", null);
-        const adapter_raw = first(ctx, "LOOP_ADAPTER", "LOOP_DIR", "TF_DS_LOOP_ADAPTER", "DSV41_LOOP_DIR");
-        const zero_raw = first(ctx, "LOOP_ZERO", "TF_DS_LOOP_ZERO", "DSV41_LOOP_ZERO", null);
-        const omega_raw = first(ctx, "LOOP_CD_OMEGA", "TF_DS_LOOP_CD_OMEGA", "DSV41_LOOP_CD_OMEGA", null);
-        const ref_raw = first(ctx, "LOOP_CD_REF", "TF_DS_LOOP_CD_REF", "DSV41_LOOP_CD_REF", null);
+        const depth_raw = first(ctx, &.{ "LOOP_DEPTH", "TF_DS_LOOP_DEPTH", "TF_DS_DEPTH", "DSV41_LOOP_DEPTH" });
+        const adapter_raw = first(ctx, &.{ "LOOP_ADAPTER", "LOOP_DIR", "TF_DS_LOOP_ADAPTER", "DSV41_LOOP_DIR" });
+        const zero_raw = first(ctx, &.{ "LOOP_ZERO", "TF_DS_LOOP_ZERO", "DSV41_LOOP_ZERO" });
+        const omega_raw = first(ctx, &.{ "LOOP_CD_OMEGA", "TF_DS_LOOP_CD_OMEGA", "DSV41_LOOP_CD_OMEGA" });
+        const ref_raw = first(ctx, &.{ "LOOP_CD_REF", "TF_DS_LOOP_CD_REF", "DSV41_LOOP_CD_REF" });
         const ref_text = std.mem.trim(u8, ref_raw orelse "", " \t\r\n");
         return .{
             .depth = try parseDepth(depth_raw),
@@ -44,11 +44,8 @@ pub const Options = struct {
         };
     }
 
-    fn first(ctx: anytype, a: [:0]const u8, b: [:0]const u8, c: [:0]const u8, d: ?[:0]const u8) ?[]const u8 {
-        if (ctx.get(a)) |v| return v;
-        if (ctx.get(b)) |v| return v;
-        if (ctx.get(c)) |v| return v;
-        if (d) |name| if (ctx.get(name)) |v| return v;
+    fn first(ctx: anytype, names: []const [:0]const u8) ?[]const u8 {
+        for (names) |name| if (ctx.get(name)) |v| return v;
         return null;
     }
 
@@ -246,6 +243,13 @@ test "loop aliases defer to LOOP_* and depth 2 requires TP2" {
     const o = try Options.parse(&Fake{});
     try std.testing.expectEqual(@as(u8, 2), o.depth);
     try std.testing.expectEqualStrings("/exports/a", o.adapterDir().?);
+    const DepthAlias = struct {
+        fn get(_: *const @This(), name: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, name, "TF_DS_LOOP_DEPTH")) return "2";
+            return null;
+        }
+    };
+    try std.testing.expectEqual(@as(u8, 2), (try Options.parse(&DepthAlias{})).depth);
     try std.testing.expectError(error.LoopNeedsTp2, validateTopology(o, 0, 4, null));
     try std.testing.expectError(error.LoopNeedsTp2, validateTopology(o, 2, 2, null));
     try validateTopology(o, 0, 2, "2");
