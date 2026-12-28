@@ -1,5 +1,5 @@
 /* R5-A loop-adapter kernels on gfx1151: entry transform, projection LoRA deltas, row-local reduction, and LoopCD.
- * Explicit FP32 FMA accumulation in increasing input order (-ffp-contract=off) with BF16 boundaries.
+ * Explicit FP32 FMA accumulation (-ffp-contract=off) with per-lane strided FMA + warp-shuffle reduction and BF16 boundaries.
  *
  * loop.lora_a: t[g][r][c] = sum_k f32(x[r, g*x_gstride + k]) * A[g][k][c] for c < C (16 or 32). A tile is four rows,
  * 256 threads: lane t accumulates k = t, t + 256, ... in order with fmaf, the 32 lanes reduce by xor shuffles

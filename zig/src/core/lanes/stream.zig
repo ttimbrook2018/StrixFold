@@ -197,6 +197,7 @@ pub const Stream = struct {
     think_open: bool,
     loop_guard: bool,
     loop_policy: LoopPolicy = .always,
+    ever_looped: bool = false,
     loop_period: ?u32 = null,
     chunks: []const u32,
     reuse: Reuse = .{},
@@ -267,6 +268,7 @@ pub const Stream = struct {
             .structure = spec.structure,
         };
         if (s.reuse.reply_rows > 0) s.reply_at = s.prompt_len / s.reuse.reply_rows * s.reuse.reply_rows;
+        s.ever_looped = s.wantsLoop();
         try s.context.appendSlice(gpa, spec.prompt);
         return s;
     }
@@ -278,6 +280,11 @@ pub const Stream = struct {
             .off => false,
             .think_only => s.think_open,
         };
+    }
+
+    /// True once a looped stream (e.g. think_only after </think>) transitions to non-looped decode.
+    pub fn hasMixedLoopMode(s: *const Stream) bool {
+        return s.ever_looped and !s.wantsLoop();
     }
 
     /// The loop group a shared round is formed within (1 looped, 0 stock: round.Graphs.Key.mode).
@@ -475,9 +482,9 @@ test "think_only opens the think block without a guard or budget and closes at i
     try std.testing.expect(s.think_open);
     try std.testing.expect(s.wantsLoop());
     _ = try s.commit(gpa, &.{12});
-    try std.testing.expect(s.think_open and s.wantsLoop());
+    try std.testing.expect(s.think_open and s.wantsLoop() and !s.hasMixedLoopMode());
     _ = try s.commit(gpa, &.{91});
-    try std.testing.expect(!s.think_open and !s.wantsLoop());
+    try std.testing.expect(!s.think_open and !s.wantsLoop() and s.hasMixedLoopMode());
 }
 
 test "loop guard fires, closes thinking, and latches once" {

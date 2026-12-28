@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Loop fixture generators: pinned SHA-256 regression cases and the numpy temporary-elision preflight.
 
-    python3 -m unittest tools/dsv41-hip/test_loop_fixtures.py
+    python3 -B tools/dsv41-hip/test_loop_fixtures.py
 """
 import hashlib
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -97,4 +98,6 @@ class PinnedFixtures(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if np is None and os.environ.get("REQUIRE_LOOP_FIXTURES_PY") == "1":
+        sys.exit("REQUIRE_LOOP_FIXTURES_PY=1: numpy is required to run pinned loop fixture tests")
     unittest.main()

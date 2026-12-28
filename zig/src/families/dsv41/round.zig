@@ -1268,9 +1268,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
             const head: u8 = if (probe != null or two2d(e) != null) 0 else @intFromEnum(rd.head);
             // a candidate round's kernel launch carries `want`, so its captures are keyed by it too
             const want: u8 = if (head == @intFromEnum(HeadMode.candidates) or head == @intFromEnum(HeadMode.check_candidates)) rd.want else 0;
-            // the loop schedule (depth 2) changes only a stretch that schedules the recurrent core (the turn, pass 1
-            const stretch_loops = if (loop) |lp| (li <= lp.core[0] and lp.core[1] <= end) else false;
-            const mode: u8 = if (stretch_loops) 0x80 else 0;
+            // Any stretch reaching core or coda runs different kernels/LoRA at depth 2 and needs a distinct graph key.
+            const mode: u8 = loopGraphMode(loop, end);
             try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .head = head, .want = want, .mode = mode }, e, rd, ch, cs, rings, loop, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, loop, &cy, li, end, probe);
@@ -1854,4 +1853,20 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     try std.testing.expectError(error.CollectiveFailed, rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 9)));
     try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @backingInt(coll.Reason.device_fault) } });
     try std.testing.expect(rd.pf_pending == null);
+}
+
+/// Graph key mode byte for stretch `[li, end)`: prelude stretches share stock graphs; core and coda stretches split.
+fn loopGraphMode(loop: ?*const loop_resident.Loop, end: usize) u8 {
+    return if (loop) |lp| (if (end > lp.core[0]) @as(u8, 0x80) else 0) else 0;
+}
+
+test "loopGraphMode separates both core and coda-only stretches from stock graphs" {
+    const lp: loop_resident.Loop = .{ .mode = .r5a, .core = .{ 24, 36 }, .coda = .{ 36, 40 }, .scale = 2.0, .digest = 0, .k = undefined };
+    // Prelude stretch [0, 14) shares stock graph key
+    try std.testing.expectEqual(@as(u8, 0), loopGraphMode(&lp, 14));
+    try std.testing.expectEqual(@as(u8, 0), loopGraphMode(&lp, 24));
+    // Core-containing stretch [14, 40) and coda-only stretch [36, 40) both get distinct loop graph key 0x80
+    try std.testing.expectEqual(@as(u8, 0x80), loopGraphMode(&lp, 36));
+    try std.testing.expectEqual(@as(u8, 0x80), loopGraphMode(&lp, 40));
+    try std.testing.expectEqual(@as(u8, 0), loopGraphMode(null, 40));
 }

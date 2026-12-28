@@ -651,4 +651,12 @@ test "a prompt resumes the kept state of its mode, and another mode's state is k
     try std.testing.expectEqual(@as(u32, 6), s.peekSealedMode(&t, &.{}, &.{}, true));
     try std.testing.expect(s.keepSealedMode(&t, &.{}, 6, null, &.{}, true)); // same mode dedups
     try std.testing.expectEqual(@as(usize, 3), s.entries.items.len);
+    f.at = 8;
+    f.save_mode = false;
+    try std.testing.expect(s.keepReplyMode(&t, &.{}, null, &.{}, 2, 16, false));
+    f.save_mode = true;
+    try std.testing.expect(s.keepReplyMode(&t, &.{}, null, &.{}, 2, 16, true));
+    try std.testing.expectEqual(@as(usize, 5), s.entries.items.len); // reply states stay separated by mode
+    try std.testing.expect(!(@as(*Fake.State, @ptrCast(@alignCast(s.findSealedMode(&t, &.{}, &.{}, false).?.saved)))).mode);
+    try std.testing.expect((@as(*Fake.State, @ptrCast(@alignCast(s.findSealedMode(&t, &.{}, &.{}, true).?.saved)))).mode);
 }

@@ -12,18 +12,19 @@ die() { echo "$(basename "$0"): $*" >&2; exit 1; }
 serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
+  # Clear loop keys before sourcing so omitted keys never inherit ambient shell environment
+  LOOP_DEPTH= LOOP_ADAPTER= LOOP_ZERO= LOOP_CD_OMEGA= LOOP_MODE= LORA_FP32= LORA_DECODE_BF16=
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
   local v
-  # the loop adapter settings: empty means the engine's default (depth 1 stock), and nothing leaks into the
-  # rank's env -i environment unless it is set here; exported as TF_DS_LOOP_* / TF_DS_LORA_*
-  LOOP_DEPTH=${LOOP_DEPTH:-} LOOP_ADAPTER=${LOOP_ADAPTER:-} LOOP_ZERO=${LOOP_ZERO:-}
-  LOOP_CD_OMEGA=${LOOP_CD_OMEGA:-} LOOP_CD_REF=${LOOP_CD_REF:-} LOOP_MODE=${LOOP_MODE:-} LORA_FP32=${LORA_FP32:-}
-  LORA_DECODE_BF16=${LORA_DECODE_BF16:-${TF_DS_LORA_DECODE_BF16:-}}
   # in this order: a path may name one expanded before it ($BUNDLE)
   for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT; do eval "$v=\"${!v}\""; done
-  [ -n "$LOOP_ADAPTER" ] && eval "LOOP_ADAPTER=\"$LOOP_ADAPTER\""
+  if [ -n "$LOOP_ADAPTER" ]; then
+    LOOP_ADAPTER=${LOOP_ADAPTER//\$HOME/$HOME}
+    LOOP_ADAPTER=${LOOP_ADAPTER//\$\{HOME\}/$HOME}
+    case "$LOOP_ADAPTER" in /*) ;; *) die "LOOP_ADAPTER must be an absolute path (or \$HOME/...): $LOOP_ADAPTER";; esac
+  fi
   case ${LOOP_DEPTH:-1} in 1|2) ;; *) die "LOOP_DEPTH must be 1 (stock) or 2 (the R5-A loop path), not $LOOP_DEPTH";; esac
   case ${LOOP_ZERO:-0} in 0|1) ;; *) die "LOOP_ZERO must be 0 or 1, not $LOOP_ZERO";; esac
   if [ -n "$LOOP_CD_OMEGA" ]; then
@@ -31,17 +32,14 @@ serve_load() {
       awk -v x="$LOOP_CD_OMEGA" 'BEGIN { exit !(x == x && x <= 3.4028235e38 && x >= -3.4028235e38) }' ||
       die "LOOP_CD_OMEGA must be a finite number (0: off, the default), not $LOOP_CD_OMEGA"
   fi
-  if [ -n "$LOOP_CD_REF" ]; then
-    case ${LOOP_CD_REF,,} in prev|first) ;; *) die "LOOP_CD_REF must be prev (the default) or first, not $LOOP_CD_REF";; esac
-  fi
   if [ -n "$LOOP_MODE" ]; then
     case ${LOOP_MODE,,} in always|off|think|effort_think|auto|effort) ;; *) die "LOOP_MODE must be always, off, think, effort_think, auto or effort (empty: always), not $LOOP_MODE";; esac
   fi
   case ${LORA_FP32:-0} in 0|1) ;; *) die "LORA_FP32 must be 0 or 1 (empty: 0, the fused BF16 path), not $LORA_FP32";; esac
   case ${LORA_DECODE_BF16:-0} in 0|1) ;; *) die "LORA_DECODE_BF16 must be 0 or 1 (empty: 0, fp32 decode LoRA), not $LORA_DECODE_BF16";; esac
   if [ "${LOOP_DEPTH:-1}" = 1 ]; then
-    { [ -z "$LOOP_CD_OMEGA" ] || awk -v x="$LOOP_CD_OMEGA" 'BEGIN { exit !(x == 0) }'; } &&
-      [ -z "$LOOP_CD_REF" ] || die "LoopCD (LOOP_CD_OMEGA or LOOP_CD_REF) needs LOOP_DEPTH=2"
+    { [ -z "$LOOP_CD_OMEGA" ] || awk -v x="$LOOP_CD_OMEGA" 'BEGIN { exit !(x == 0) }'; } ||
+      die "LoopCD (LOOP_CD_OMEGA) needs LOOP_DEPTH=2"
     # the per-request policy and the loop LoRA compute are refused at depth 1: they would silently do nothing
     [ -z "$LOOP_MODE" ] || die "LOOP_MODE needs LOOP_DEPTH=2 (depth 1 is stock)"
     { [ -z "$LORA_FP32" ] || [ "$LORA_FP32" = 0 ]; } || die "LORA_FP32=1 needs LOOP_DEPTH=2 (depth 1 is stock)"
@@ -313,9 +311,8 @@ serve_env() {
   [ -n "$LOOP_ADAPTER" ] && SERVE_ENV+=(TF_DS_LOOP_ADAPTER="$LOOP_ADAPTER")
   [ -n "$LOOP_ZERO" ] && SERVE_ENV+=(TF_DS_LOOP_ZERO="$LOOP_ZERO")
   [ -n "$LOOP_CD_OMEGA" ] && SERVE_ENV+=(TF_DS_LOOP_CD_OMEGA="$LOOP_CD_OMEGA")
-  [ -n "$LOOP_CD_REF" ] && SERVE_ENV+=(TF_DS_LOOP_CD_REF="$LOOP_CD_REF")
-  # the per-request loop policy (server chat.zig): always (unset), off, think, effort_think, auto, effort
-  [ -n "$LOOP_MODE" ] && SERVE_ENV+=(TF_DS_LOOP_MODE="${LOOP_MODE,,}")
+  # the per-request loop policy (rank 0 chat.zig only, propagated per frame): always (unset), off, think, ...
+  [ "$RANK" = 0 ] && [ -n "$LOOP_MODE" ] && SERVE_ENV+=(TF_DS_LOOP_MODE="${LOOP_MODE,,}")
   # the loop LoRA compute: 1 keeps the fp32 kernels (the reference arithmetic); empty/0: the fused BF16 path
   [ -n "$LORA_FP32" ] && SERVE_ENV+=(TF_DS_LORA_FP32="$LORA_FP32")
   # decode LoRA compute: 1 selects bf16_t decode LoRA kernels on both ranks; empty/0: fp32 decode LoRA

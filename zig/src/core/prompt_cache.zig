@@ -351,15 +351,20 @@ pub const Store = struct {
 
     /// keepSealed inside a reply, at the end of `key` (the prompt's ids and the reply's), every `step` rows.
     pub fn keepReply(s: *Store, key: []const u32, spans: []const KeySpan, owner: ?*anyopaque, starts: []const u32, step: u32, grid: u32) bool {
+        return s.keepReplyMode(key, spans, owner, starts, step, grid, null);
+    }
+
+    /// keepReply with an explicit loop mode tag so reply states never deduplicate across stock/looped modes.
+    pub fn keepReplyMode(s: *Store, key: []const u32, spans: []const KeySpan, owner: ?*anyopaque, starts: []const u32, step: u32, grid: u32, want_mode: ?bool) bool {
         // of those off `grid` the newest two stay (a short next message has the newest inside its prompt's tail)
         var i = s.entries.items.len;
         while (grid > 0 and i > 0) {
             i -= 1;
             const e = s.entries.items[i];
             if (!e.reply or e.shared or e.at % grid == 0 or e.at + step >= key.len) continue;
-            if (std.mem.eql(u32, e.tokens, key[0..e.tokens.len])) s.remove(i);
+            if (std.mem.eql(u32, e.tokens, key[0..e.tokens.len]) and s.modeMatches(e, want_mode)) s.remove(i);
         }
-        return s.keepState(key, spans, @intCast(key.len), owner, starts, true, null);
+        return s.keepState(key, spans, @intCast(key.len), owner, starts, true, want_mode);
     }
 
     fn keepState(s: *Store, prompt: []const u32, spans: []const KeySpan, at: u32, owner: ?*anyopaque, starts: []const u32, reply: bool, want_mode: ?bool) bool {

@@ -11,15 +11,12 @@ pub const HostAdapter = host.HostAdapter;
 pub const digestOf = host.digestOf;
 
 pub const Mode = enum(u8) { stock, zero, r5a };
-pub const CdRef = enum(u8) { prev, first };
 
 pub const Options = struct {
     depth: u8 = 1,
     dir: ?[]const u8 = null, // TF_DS_LOOP_ADAPTER (the sushi-dsv41-loop-v1 export directory)
     zero: bool = false, // TF_DS_LOOP_ZERO: depth 2 without an adapter, Gate 0's schedule
-    cd_omega: f32 = 0,
-    cd_ref: CdRef = .prev,
-    cd_ref_set: bool = false, // an explicit TF_DS_LOOP_CD_REF is a LoopCD request even with omega 0
+    cd_omega: f32 = 0, // TF_DS_LOOP_CD_OMEGA: LoopCD-Hidden strength against previous pass (0: off)
     lora_fp32: bool = false, // TF_DS_LORA_FP32=1: fp32 loop kernels only (handshake-verified at depth 2)
     lora_decode_bf16: bool = false, // TF_DS_LORA_DECODE_BF16=1: bf16_t decode LoRA kernels (handshake-verified)
     resolved_digest: ?u64 = null, // opened adapter content digest; null before admission
@@ -34,17 +31,13 @@ pub const Options = struct {
         const adapter_raw = first(ctx, &.{ "TF_DS_LOOP_ADAPTER", "LOOP_ADAPTER", "LOOP_DIR", "DSV41_LOOP_DIR" });
         const zero_raw = first(ctx, &.{ "TF_DS_LOOP_ZERO", "LOOP_ZERO", "DSV41_LOOP_ZERO" });
         const omega_raw = first(ctx, &.{ "TF_DS_LOOP_CD_OMEGA", "LOOP_CD_OMEGA", "DSV41_LOOP_CD_OMEGA" });
-        const ref_raw = first(ctx, &.{ "TF_DS_LOOP_CD_REF", "LOOP_CD_REF", "DSV41_LOOP_CD_REF" });
         const lora_fp32_raw = first(ctx, &.{"TF_DS_LORA_FP32"});
         const lora_dec_raw = first(ctx, &.{"TF_DS_LORA_DECODE_BF16"});
-        const ref_text = std.mem.trim(u8, ref_raw orelse "", " \t\r\n");
         return .{
             .depth = try parseDepth(depth_raw),
             .dir = if (adapter_raw) |v| (if (std.mem.trim(u8, v, " \t\r\n").len == 0) null else std.mem.trim(u8, v, " \t\r\n")) else null,
             .zero = try parseFlag(zero_raw),
             .cd_omega = try parseOmega(omega_raw),
-            .cd_ref = try parseCdRef(ref_raw),
-            .cd_ref_set = ref_text.len != 0,
             .lora_fp32 = parseLoraBool(lora_fp32_raw),
             .lora_decode_bf16 = parseLoraBool(lora_dec_raw),
         };
@@ -64,10 +57,10 @@ pub const Options = struct {
         return o.depth == 2 and o.cd_omega != 0;
     }
 
-    /// Depth 1 is always stock. Depth 2 is zero with LOOP_ZERO=1, else R5-A with an adapter.
+    /// Depth 1 is always stock. Depth 2 is zero with TF_DS_LOOP_ZERO=1, else R5-A with an adapter.
     pub fn mode(o: Options) !Mode {
         if (!std.math.isFinite(o.cd_omega)) return error.BadLoopCdOmega;
-        if (o.depth != 2 and (o.cd_omega != 0 or o.cd_ref_set)) return error.LoopCdNeedsDepth2;
+        if (o.depth != 2 and o.cd_omega != 0) return error.LoopCdNeedsDepth2;
         return switch (o.depth) {
             1 => .stock,
             2 => if (o.zero) .zero else if (o.adapterDir() != null) .r5a else error.LoopNeedsAdapter,
@@ -86,7 +79,7 @@ pub const Options = struct {
             try w.print(" loop_adapter={x:0>16}", .{digest});
         }
         if (o.cdActive()) {
-            try w.print(" loop_cd={x:0>8}/{s}", .{ @as(u32, @bitCast(o.cd_omega)), @tagName(o.cd_ref) });
+            try w.print(" loop_cd={x:0>8}", .{@as(u32, @bitCast(o.cd_omega))});
         }
         if (o.lora_fp32) try w.print(" lora_fp32=1", .{});
         if (o.lora_decode_bf16) try w.print(" lora_decode_bf16=1", .{});
@@ -127,14 +120,6 @@ fn parseOmega(v: ?[]const u8) !f32 {
     const x = std.fmt.parseFloat(f32, s) catch return error.BadLoopCdOmega;
     if (!std.math.isFinite(x)) return error.BadLoopCdOmega;
     return x;
-}
-
-/// LOOP_CD_REF: unset/empty prev, "prev" or "first" (the reference's two references).
-pub fn parseCdRef(v: ?[]const u8) !CdRef {
-    const s = std.mem.trim(u8, v orelse return .prev, " \t\r\n");
-    if (s.len == 0 or std.ascii.eqlIgnoreCase(s, "prev")) return .prev;
-    if (std.ascii.eqlIgnoreCase(s, "first")) return .first;
-    return error.BadLoopCdRef;
 }
 
 /// The topology depth 2 needs: TP2 exactly. `env_world` is TF_TP_WORLD when the launcher supplied it.
@@ -196,13 +181,11 @@ test "loop modes: depth 1 stock, depth 2 zero or adapter, LoopCD needs depth 2" 
         adapter: ?[]const u8 = null,
         zero: ?[]const u8 = null,
         omega: ?[]const u8 = null,
-        ref: ?[]const u8 = null,
         fn get(f: *const @This(), name: [:0]const u8) ?[]const u8 {
             if (std.mem.eql(u8, name, "LOOP_DEPTH")) return f.depth;
             if (std.mem.eql(u8, name, "LOOP_ADAPTER")) return f.adapter;
             if (std.mem.eql(u8, name, "LOOP_ZERO")) return f.zero;
             if (std.mem.eql(u8, name, "LOOP_CD_OMEGA")) return f.omega;
-            if (std.mem.eql(u8, name, "LOOP_CD_REF")) return f.ref;
             return null;
         }
     };
@@ -223,8 +206,6 @@ test "loop modes: depth 1 stock, depth 2 zero or adapter, LoopCD needs depth 2" 
     try std.testing.expectError(error.LoopCdNeedsDepth2, (try Options.parse(&f)).mode());
     f.omega = "0";
     try std.testing.expectEqual(Mode.stock, try (try Options.parse(&f)).mode());
-    f.ref = "prev";
-    try std.testing.expectError(error.LoopCdNeedsDepth2, (try Options.parse(&f)).mode());
     f.omega = "0.3";
     f.depth = "2";
     const cd = try Options.parse(&f);
@@ -232,16 +213,12 @@ test "loop modes: depth 1 stock, depth 2 zero or adapter, LoopCD needs depth 2" 
     try std.testing.expect(std.mem.indexOf(u8, try cd.planSuffix(&buf), " loop_cd=") != null);
 }
 
-test "LoopCD values are finite and reference names are prev or first" {
+test "LoopCD omega values must be finite" {
     try std.testing.expectEqual(@as(f32, 0.3), try parseOmega("0.3"));
     try std.testing.expectEqual(@as(f32, 0), try parseOmega(""));
     try std.testing.expectError(error.BadLoopCdOmega, parseOmega("nan"));
     try std.testing.expectError(error.BadLoopCdOmega, parseOmega("inf"));
     try std.testing.expectError(error.BadLoopCdOmega, parseOmega("nope"));
-    try std.testing.expectEqual(CdRef.prev, try parseCdRef(null));
-    try std.testing.expectEqual(CdRef.prev, try parseCdRef("PREV"));
-    try std.testing.expectEqual(CdRef.first, try parseCdRef("first"));
-    try std.testing.expectError(error.BadLoopCdRef, parseCdRef("current"));
 }
 
 test "TF_DS_LOOP_* takes precedence over aliases, LoRA modes enter depth-2 handshake, and depth 2 requires TP2" {

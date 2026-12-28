@@ -1194,8 +1194,8 @@ pub const Lanes = struct {
         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
         // kept prompt), each at the chunk end at or before it
         const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
-        // sf-disk: a pass that keeps states writes its finished blocks as it goes (diskStream)
-        if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
+        // sf-disk: a pass that keeps states writes its finished blocks as it goes (stock skipped on depth-2 models)
+        if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens and (s.wantsLoop() or self.m.loop_resident == null);
         m.fill_seq = seq.items;
         const own: []Span = if (spans.items.len > 0) try gpa.dupe(Span, spans.items) else &.{};
         self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .keyed = keyed, .cut = cut, .spans = own };
@@ -1784,6 +1784,7 @@ pub const Lanes = struct {
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
         // inside the reply only as the round that reached `at` ends: the rings then still hold the window before it
         const reply = at > s.prompt_len;
+        if (reply and self.m.loop_resident != null and s.hasMixedLoopMode()) return error.NotAChunkEnd;
         if (at == 0 or at % stepOf(reply) != 0) return error.NotAChunkEnd;
         if (if (reply) at > s.cache_len or s.cache_len - at >= window_rows else at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)

@@ -101,7 +101,7 @@ def lora_a(x_bits, a):
 
 
 def lora_b_delta(t, b, scale, chunk=64):
-    """Reference LoRA B local BF16 deltas; exact FMA per step to match the kernel's __fmaf_rn."""
+    """Reference LoRA B local BF16 deltas: float64 multiply-add rounded once per step to f32 (tolerance-checked vs __fmaf_rn)."""
     groups, rows, rank = t.shape
     n = b.shape[2]
     delta = np.empty((rows, groups, n), dtype=np.uint16)

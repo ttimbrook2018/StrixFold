@@ -66,13 +66,19 @@ jobs:
           [ ${#failed[@]} = 0 ] || { echo "failed: ${failed[*]}"; exit 1; }
       - name: Python tests
         if: success() || failure()
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          REQUIRE_LOOP_FIXTURES_PY: "1"
         run: |
+          python3 -m venv /tmp/py-ci
+          /tmp/py-ci/bin/pip install --quiet numpy==2.3.5
           failed=()
           for t in tools/dsv41-hip/test_*.py tools/dsv41-zig/kit/test_kit_vision.py \
                    tools/strixfold/test_doctor.py tools/release/test_package.py zig/tests/cuda/nemotron/test_aot_manifest.py; do
             case $t in */test_vision_http.py) continue;; esac # needs a model's tokenizer
             echo "== $t"
-            python3 -B "$t" || failed+=("$t")
+            /tmp/py-ci/bin/python -B "$t" || failed+=("$t")
           done
           [ ${#failed[@]} = 0 ] || { echo "failed: ${failed[*]}"; exit 1; }
       - name: Lean check against the committed count

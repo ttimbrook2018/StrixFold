@@ -73,7 +73,6 @@ pub const Shape = struct {
     ring_bytes: usize,
     anchor_rows: usize,
     cd_omega: f32 = 0,
-    cd_ref: loop_adapter.CdRef = .prev,
     fused: bool = true, // the fused BF16 LoRA (loop_lora.fusedFromEnv): bf16 A^T/B^T copies through hipBLAS
     decode_bf16: bool = false, // TF_DS_LORA_DECODE_BF16=1: opt-in bf16_t decode kernels (default fp32_t)
 };
@@ -93,7 +92,6 @@ pub const Loop = struct {
     scale: f32,
     digest: u64,
     cd_omega: f32 = 0,
-    cd_ref: loop_adapter.CdRef = .prev,
     round: Round = .oracle,
     layers: [loop_adapter.host.max_layers]?Layer = @splat(null),
     entry: ?Entry = null,
@@ -389,7 +387,6 @@ pub fn upload(gpa: std.mem.Allocator, mode: Mode, host: ?*const HostAdapter, d: 
         .scale = if (host) |h| h.meta.scale else 0,
         .digest = if (host) |h| h.digest else 0,
         .cd_omega = sh.cd_omega,
-        .cd_ref = sh.cd_ref,
         .round = if (host) |h| h.meta.round else .oracle,
         .fused = sh.fused,
         .decode_bf16 = sh.decode_bf16,

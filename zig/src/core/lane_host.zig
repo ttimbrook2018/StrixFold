@@ -137,6 +137,8 @@ pub const LaneHost = struct {
             const h = job.host;
             const store = h.cache orelse return;
             if (!job.cacheable() or at <= s.prompt_len or at > s.context.items.len) return;
+            // After </think>, a previously looped stream's coda rings hold loop-coda LoRA K; never keep as stock.
+            if (s.hasMixedLoopMode()) return;
             job.reported();
             if (h.filling) |f| f.reported(); // the paused pass restored at its start: this keep may evict that entry
             const key = h.gpa.alloc(u32, at) catch return;
@@ -145,7 +147,7 @@ pub const LaneHost = struct {
             @memcpy(key[s.prompt_len..], s.context.items[s.prompt_len..at]);
             h.cache_lock.lockUncancelable(h.io);
             defer h.cache_lock.unlock(h.io);
-            _ = store.keepReply(key, job.spans, s, job.request.chunks, h.reply_rows, h.reply_grid);
+            _ = store.keepReplyMode(key, job.spans, s, job.request.chunks, h.reply_rows, h.reply_grid, s.wantsLoop());
         }
 
         /// Report a restored prefix or its failed copy; an untouched prefix remains kept.
