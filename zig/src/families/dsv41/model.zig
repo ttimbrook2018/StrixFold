@@ -2476,7 +2476,7 @@ test "loop depth 1 keeps the stock plan and sf-disk identity; depth 2 names its 
     try std.testing.expectEqualStrings(stock, try Model.planText(&stock_buf, p));
     // depth 1 is stock even when the depth-2 settings are present: no loop token, no file read, no schedule change
     var d1_buf: [512]u8 = undefined;
-    p.loop = .{ .depth = 1, .dir = "/exports/r5a-000300", .zero = true };
+    p.loop = .{ .depth = 1, .dir = "/exports/r5a-000300", .zero = true, .lora_fp32 = true, .lora_decode_bf16 = true };
     try std.testing.expectEqualStrings(stock, try Model.planText(&d1_buf, p));
     var zero_buf: [512]u8 = undefined;
     p.loop = .{ .depth = 2, .zero = true, .dir = "/exports/ignored-by-zero" };
@@ -2484,11 +2484,11 @@ test "loop depth 1 keeps the stock plan and sf-disk identity; depth 2 names its 
     try std.testing.expectEqualStrings(stock ++ " loop=2 loop_mode=zero", zero);
     var r5a_buf: [512]u8 = undefined;
     var want_buf: [512]u8 = undefined;
-    p.loop = .{ .depth = 2, .dir = "/exports/r5a-000300", .cd_omega = 0.3, .cd_ref = .first };
+    p.loop = .{ .depth = 2, .dir = "/exports/r5a-000300", .cd_omega = 0.3, .cd_ref = .first, .lora_fp32 = true, .lora_decode_bf16 = true };
     const r5a = try Model.planText(&r5a_buf, p);
     const adapter = std.hash.Wyhash.hash(0, "/exports/r5a-000300");
     const omega = @as(u32, @bitCast(@as(f32, 0.3)));
-    const want = try std.fmt.bufPrint(&want_buf, "{s} loop=2 loop_mode=r5a loop_adapter={x:0>16} loop_cd={x:0>8}/first", .{ stock, adapter, omega });
+    const want = try std.fmt.bufPrint(&want_buf, "{s} loop=2 loop_mode=r5a loop_adapter={x:0>16} loop_cd={x:0>8}/first lora_fp32=1 lora_decode_bf16=1", .{ stock, adapter, omega });
     try std.testing.expectEqualStrings(want, r5a);
     p.loop = .{ .depth = 2 };
     try std.testing.expectError(error.LoopNeedsAdapter, Model.planText(&r5a_buf, p));

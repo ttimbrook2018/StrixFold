@@ -16,11 +16,11 @@ serve_load() {
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
   local v
-  # the loop adapter settings (PR 1): empty means the engine's default (depth 1 stock), and nothing leaks into the
-  # rank's env -i environment unless it is set here; LOOP_* names match loop_adapter.zig
+  # the loop adapter settings: empty means the engine's default (depth 1 stock), and nothing leaks into the
+  # rank's env -i environment unless it is set here; exported as TF_DS_LOOP_* / TF_DS_LORA_*
   LOOP_DEPTH=${LOOP_DEPTH:-} LOOP_ADAPTER=${LOOP_ADAPTER:-} LOOP_ZERO=${LOOP_ZERO:-}
   LOOP_CD_OMEGA=${LOOP_CD_OMEGA:-} LOOP_CD_REF=${LOOP_CD_REF:-} LOOP_MODE=${LOOP_MODE:-} LORA_FP32=${LORA_FP32:-}
-  TF_DS_LORA_DECODE_BF16=${TF_DS_LORA_DECODE_BF16:-}
+  LORA_DECODE_BF16=${LORA_DECODE_BF16:-${TF_DS_LORA_DECODE_BF16:-}}
   # in this order: a path may name one expanded before it ($BUNDLE)
   for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT; do eval "$v=\"${!v}\""; done
   [ -n "$LOOP_ADAPTER" ] && eval "LOOP_ADAPTER=\"$LOOP_ADAPTER\""
@@ -38,14 +38,14 @@ serve_load() {
     case ${LOOP_MODE,,} in always|off|think|effort_think|auto|effort) ;; *) die "LOOP_MODE must be always, off, think, effort_think, auto or effort (empty: always), not $LOOP_MODE";; esac
   fi
   case ${LORA_FP32:-0} in 0|1) ;; *) die "LORA_FP32 must be 0 or 1 (empty: 0, the fused BF16 path), not $LORA_FP32";; esac
-  case ${TF_DS_LORA_DECODE_BF16:-0} in 0|1) ;; *) die "TF_DS_LORA_DECODE_BF16 must be 0 or 1 (empty: 0, fp32 decode LoRA), not $TF_DS_LORA_DECODE_BF16";; esac
+  case ${LORA_DECODE_BF16:-0} in 0|1) ;; *) die "LORA_DECODE_BF16 must be 0 or 1 (empty: 0, fp32 decode LoRA), not $LORA_DECODE_BF16";; esac
   if [ "${LOOP_DEPTH:-1}" = 1 ]; then
     { [ -z "$LOOP_CD_OMEGA" ] || awk -v x="$LOOP_CD_OMEGA" 'BEGIN { exit !(x == 0) }'; } &&
       [ -z "$LOOP_CD_REF" ] || die "LoopCD (LOOP_CD_OMEGA or LOOP_CD_REF) needs LOOP_DEPTH=2"
     # the per-request policy and the loop LoRA compute are refused at depth 1: they would silently do nothing
     [ -z "$LOOP_MODE" ] || die "LOOP_MODE needs LOOP_DEPTH=2 (depth 1 is stock)"
     { [ -z "$LORA_FP32" ] || [ "$LORA_FP32" = 0 ]; } || die "LORA_FP32=1 needs LOOP_DEPTH=2 (depth 1 is stock)"
-    { [ -z "$TF_DS_LORA_DECODE_BF16" ] || [ "$TF_DS_LORA_DECODE_BF16" = 0 ]; } || die "TF_DS_LORA_DECODE_BF16=1 needs LOOP_DEPTH=2 (depth 1 is stock)"
+    { [ -z "$LORA_DECODE_BF16" ] || [ "$LORA_DECODE_BF16" = 0 ]; } || die "LORA_DECODE_BF16=1 needs LOOP_DEPTH=2 (depth 1 is stock)"
   fi
   PROMPT_DISK_GIB=${PROMPT_DISK_GIB:-0}
   [ -n "${PROMPT_DISK_DIR:-}" ] && eval "PROMPT_DISK_DIR=\"$PROMPT_DISK_DIR\""
@@ -309,17 +309,17 @@ serve_env() {
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
   # the loop adapter settings, both ranks alike (the handshake's plan compares them): nothing when unset, depth 1 stock
-  [ -n "$LOOP_DEPTH" ] && SERVE_ENV+=(LOOP_DEPTH="$LOOP_DEPTH")
-  [ -n "$LOOP_ADAPTER" ] && SERVE_ENV+=(LOOP_ADAPTER="$LOOP_ADAPTER")
-  [ -n "$LOOP_ZERO" ] && SERVE_ENV+=(LOOP_ZERO="$LOOP_ZERO")
-  [ -n "$LOOP_CD_OMEGA" ] && SERVE_ENV+=(LOOP_CD_OMEGA="$LOOP_CD_OMEGA")
-  [ -n "$LOOP_CD_REF" ] && SERVE_ENV+=(LOOP_CD_REF="$LOOP_CD_REF")
+  [ -n "$LOOP_DEPTH" ] && SERVE_ENV+=(TF_DS_LOOP_DEPTH="$LOOP_DEPTH")
+  [ -n "$LOOP_ADAPTER" ] && SERVE_ENV+=(TF_DS_LOOP_ADAPTER="$LOOP_ADAPTER")
+  [ -n "$LOOP_ZERO" ] && SERVE_ENV+=(TF_DS_LOOP_ZERO="$LOOP_ZERO")
+  [ -n "$LOOP_CD_OMEGA" ] && SERVE_ENV+=(TF_DS_LOOP_CD_OMEGA="$LOOP_CD_OMEGA")
+  [ -n "$LOOP_CD_REF" ] && SERVE_ENV+=(TF_DS_LOOP_CD_REF="$LOOP_CD_REF")
   # the per-request loop policy (server chat.zig): always (unset), off, think, effort_think, auto, effort
   [ -n "$LOOP_MODE" ] && SERVE_ENV+=(TF_DS_LOOP_MODE="${LOOP_MODE,,}")
   # the loop LoRA compute: 1 keeps the fp32 kernels (the reference arithmetic); empty/0: the fused BF16 path
   [ -n "$LORA_FP32" ] && SERVE_ENV+=(TF_DS_LORA_FP32="$LORA_FP32")
   # decode LoRA compute: 1 selects bf16_t decode LoRA kernels on both ranks; empty/0: fp32 decode LoRA
-  [ -n "$TF_DS_LORA_DECODE_BF16" ] && SERVE_ENV+=(TF_DS_LORA_DECODE_BF16="$TF_DS_LORA_DECODE_BF16")
+  [ -n "$LORA_DECODE_BF16" ] && SERVE_ENV+=(TF_DS_LORA_DECODE_BF16="$LORA_DECODE_BF16")
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
   if [ -n "${COLL_BULK:-}" ]; then

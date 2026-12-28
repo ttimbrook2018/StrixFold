@@ -175,11 +175,13 @@ the handshake plan text, and greedy outputs match stock. Note that the binary it
 `"loop"`) from pre-upgrade untagged keys so stale states are never cross-resumed.
 
 `LOOP_DEPTH=2` runs the R5-A recurrent-depth path (prefill and decode) and needs `LOOP_ADAPTER=<export dir>`
-or `LOOP_ZERO=1` for the zero-entry schedule. Both ranks must agree on the loop settings and run a two-rank
-pair. `serve.conf` forwards the engine's `LOOP_*` names; the engine also accepts the `TF_DS_LOOP_DEPTH`,
-`TF_DS_DEPTH`, `DSV41_LOOP_DEPTH`, `LOOP_DIR`, `TF_DS_LOOP_ADAPTER`, `DSV41_LOOP_DIR`, `TF_DS_LOOP_ZERO`,
-`DSV41_LOOP_ZERO`, `TF_DS_LOOP_CD_OMEGA`, `DSV41_LOOP_CD_OMEGA`, `TF_DS_LOOP_CD_REF`, and `DSV41_LOOP_CD_REF`
-aliases, while `LOOP_MODE` and `LORA_FP32` are exported as `TF_DS_LOOP_MODE` (lowercased) and `TF_DS_LORA_FP32`.
+or `LOOP_ZERO=1` for the zero-entry schedule. Both ranks must agree on all loop and LoRA precision settings
+(enforced in the rank handshake) and run a two-rank pair. `serve.conf` uses short keys (`LOOP_DEPTH`,
+`LOOP_ADAPTER`, `LOOP_ZERO`, `LOOP_CD_OMEGA`, `LOOP_CD_REF`, `LOOP_MODE`, `LORA_FP32`, `LORA_DECODE_BF16`) and
+`serve_lib.sh` exports them to the engine as `TF_DS_LOOP_DEPTH`, `TF_DS_LOOP_ADAPTER`, `TF_DS_LOOP_ZERO`,
+`TF_DS_LOOP_CD_OMEGA`, `TF_DS_LOOP_CD_REF`, `TF_DS_LOOP_MODE` (lowercased), `TF_DS_LORA_FP32`, and
+`TF_DS_LORA_DECODE_BF16`. The engine treats `TF_DS_LOOP_*` as primary and retains `LOOP_*` / `DSV41_LOOP_*` as
+fallback aliases.
 
 - `LOOP_MODE` chooses the per-request policy: empty/always runs every request at depth 2, off never does,
   think runs only while a thinking request's think block is open, effort_think runs that only at high/xhigh/max
@@ -188,11 +190,11 @@ aliases, while `LOOP_MODE` and `LORA_FP32` are exported as `TF_DS_LOOP_MODE` (lo
   non-loop snapshots in the shared tier).
 - `LOOP_CD_OMEGA` (`0.3` in the reference; `0.15` in the measured runs below) and `LOOP_CD_REF` (`prev` or
   `first`) enable LoopCD-Hidden for the depth-2 coda; any nonzero omega or explicit ref is refused at depth 1.
-- `LORA_FP32=1` keeps the fp32 loop kernels (the reference arithmetic). Empty/0 is the hybrid (not bit-exact with
-  fp32): prompt chunks of at least 64 rows use fused BF16 hipBLAS GEMMs and decode windows use fp32 loop kernels,
-  measured 6-8% faster there on gfx1151.
-- `TF_DS_LORA_DECODE_BF16=1` selects the engine's `bf16_t` decode LoRA kernels on both ranks (opt-in, not
-  bit-exact with fp32); refused at depth 1 and forwarded to both ranks at depth 2.
+- `LORA_FP32=1` (`TF_DS_LORA_FP32=1`, handshake-verified) keeps the fp32 loop kernels (the reference arithmetic).
+  Empty/0 is the hybrid (not bit-exact with fp32): prompt chunks of at least 64 rows use fused BF16 hipBLAS GEMMs
+  and decode windows use fp32 loop kernels, measured 6-8% faster there on gfx1151.
+- `LORA_DECODE_BF16=1` (`TF_DS_LORA_DECODE_BF16=1`, handshake-verified) selects the engine's `bf16_t` decode LoRA
+  kernels on both ranks (opt-in, not bit-exact with fp32); refused at depth 1 and forwarded to both ranks at depth 2.
 
 Measured single-seed paired evidence (fresh caches, fixed settings; `stock` = upstream `fb3b84f3` + `allow_scratch`
 build `80c2a3cc`, `d1` = loop build at `LOOP_DEPTH=1`, `d2` = loop build at `LOOP_DEPTH=2`, `LOOP_MODE=think`,

@@ -15,24 +15,28 @@ pub const CdRef = enum(u8) { prev, first };
 
 pub const Options = struct {
     depth: u8 = 1,
-    dir: ?[]const u8 = null, // LOOP_ADAPTER (the sushi-dsv41-loop-v1 export directory)
-    zero: bool = false, // LOOP_ZERO: depth 2 without an adapter, Gate 0's schedule
+    dir: ?[]const u8 = null, // TF_DS_LOOP_ADAPTER (the sushi-dsv41-loop-v1 export directory)
+    zero: bool = false, // TF_DS_LOOP_ZERO: depth 2 without an adapter, Gate 0's schedule
     cd_omega: f32 = 0,
     cd_ref: CdRef = .prev,
-    cd_ref_set: bool = false, // an explicit LOOP_CD_REF is a LoopCD request even with omega 0
+    cd_ref_set: bool = false, // an explicit TF_DS_LOOP_CD_REF is a LoopCD request even with omega 0
+    lora_fp32: bool = false, // TF_DS_LORA_FP32=1: fp32 loop kernels only (handshake-verified at depth 2)
+    lora_decode_bf16: bool = false, // TF_DS_LORA_DECODE_BF16=1: bf16_t decode LoRA kernels (handshake-verified)
     resolved_digest: ?u64 = null, // opened adapter content digest; null before admission
 
-    /// The environment, with LOOP_* taking precedence over the Kalibrated/vLLM aliases.
+    /// The environment, with TF_DS_LOOP_* primary and LOOP_* / DSV41_LOOP_* as fallback aliases.
     pub fn fromEnv() !Options {
         return parse(Env{});
     }
 
     pub fn parse(ctx: anytype) !Options {
-        const depth_raw = first(ctx, &.{ "LOOP_DEPTH", "TF_DS_LOOP_DEPTH", "TF_DS_DEPTH", "DSV41_LOOP_DEPTH" });
-        const adapter_raw = first(ctx, &.{ "LOOP_ADAPTER", "LOOP_DIR", "TF_DS_LOOP_ADAPTER", "DSV41_LOOP_DIR" });
-        const zero_raw = first(ctx, &.{ "LOOP_ZERO", "TF_DS_LOOP_ZERO", "DSV41_LOOP_ZERO" });
-        const omega_raw = first(ctx, &.{ "LOOP_CD_OMEGA", "TF_DS_LOOP_CD_OMEGA", "DSV41_LOOP_CD_OMEGA" });
-        const ref_raw = first(ctx, &.{ "LOOP_CD_REF", "TF_DS_LOOP_CD_REF", "DSV41_LOOP_CD_REF" });
+        const depth_raw = first(ctx, &.{ "TF_DS_LOOP_DEPTH", "LOOP_DEPTH", "TF_DS_DEPTH", "DSV41_LOOP_DEPTH" });
+        const adapter_raw = first(ctx, &.{ "TF_DS_LOOP_ADAPTER", "LOOP_ADAPTER", "LOOP_DIR", "DSV41_LOOP_DIR" });
+        const zero_raw = first(ctx, &.{ "TF_DS_LOOP_ZERO", "LOOP_ZERO", "DSV41_LOOP_ZERO" });
+        const omega_raw = first(ctx, &.{ "TF_DS_LOOP_CD_OMEGA", "LOOP_CD_OMEGA", "DSV41_LOOP_CD_OMEGA" });
+        const ref_raw = first(ctx, &.{ "TF_DS_LOOP_CD_REF", "LOOP_CD_REF", "DSV41_LOOP_CD_REF" });
+        const lora_fp32_raw = first(ctx, &.{"TF_DS_LORA_FP32"});
+        const lora_dec_raw = first(ctx, &.{"TF_DS_LORA_DECODE_BF16"});
         const ref_text = std.mem.trim(u8, ref_raw orelse "", " \t\r\n");
         return .{
             .depth = try parseDepth(depth_raw),
@@ -41,6 +45,8 @@ pub const Options = struct {
             .cd_omega = try parseOmega(omega_raw),
             .cd_ref = try parseCdRef(ref_raw),
             .cd_ref_set = ref_text.len != 0,
+            .lora_fp32 = parseLoraBool(lora_fp32_raw),
+            .lora_decode_bf16 = parseLoraBool(lora_dec_raw),
         };
     }
 
@@ -82,9 +88,16 @@ pub const Options = struct {
         if (o.cdActive()) {
             try w.print(" loop_cd={x:0>8}/{s}", .{ @as(u32, @bitCast(o.cd_omega)), @tagName(o.cd_ref) });
         }
+        if (o.lora_fp32) try w.print(" lora_fp32=1", .{});
+        if (o.lora_decode_bf16) try w.print(" lora_decode_bf16=1", .{});
         return buf[0..w.end];
     }
 };
+
+fn parseLoraBool(v: ?[]const u8) bool {
+    const s = std.mem.trim(u8, v orelse return false, " \t\r\n");
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
 
 const Env = struct {
     fn get(_: Env, name: [:0]const u8) ?[]const u8 {
@@ -231,25 +244,38 @@ test "LoopCD values are finite and reference names are prev or first" {
     try std.testing.expectError(error.BadLoopCdRef, parseCdRef("current"));
 }
 
-test "loop aliases defer to LOOP_* and depth 2 requires TP2" {
+test "TF_DS_LOOP_* takes precedence over aliases, LoRA modes enter depth-2 handshake, and depth 2 requires TP2" {
     const Fake = struct {
         fn get(_: *const @This(), name: [:0]const u8) ?[]const u8 {
-            if (std.mem.eql(u8, name, "TF_DS_DEPTH")) return "2";
+            if (std.mem.eql(u8, name, "TF_DS_LOOP_DEPTH")) return "2";
+            if (std.mem.eql(u8, name, "LOOP_DEPTH")) return "1";
             if (std.mem.eql(u8, name, "TF_DS_LOOP_ADAPTER")) return "/exports/a";
-            if (std.mem.eql(u8, name, "LOOP_DEPTH")) return null;
+            if (std.mem.eql(u8, name, "LOOP_ADAPTER")) return "/exports/b";
+            if (std.mem.eql(u8, name, "TF_DS_LORA_FP32")) return "1";
+            if (std.mem.eql(u8, name, "TF_DS_LORA_DECODE_BF16")) return "1";
             return null;
         }
     };
     const o = try Options.parse(&Fake{});
     try std.testing.expectEqual(@as(u8, 2), o.depth);
     try std.testing.expectEqualStrings("/exports/a", o.adapterDir().?);
-    const DepthAlias = struct {
+    try std.testing.expect(o.lora_fp32);
+    try std.testing.expect(o.lora_decode_bf16);
+    var pbuf: [160]u8 = undefined;
+    const suf = try o.planSuffix(&pbuf);
+    try std.testing.expect(std.mem.indexOf(u8, suf, " lora_fp32=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, suf, " lora_decode_bf16=1") != null);
+    const LegacyAlias = struct {
         fn get(_: *const @This(), name: [:0]const u8) ?[]const u8 {
-            if (std.mem.eql(u8, name, "TF_DS_LOOP_DEPTH")) return "2";
+            if (std.mem.eql(u8, name, "LOOP_DEPTH")) return "2";
+            if (std.mem.eql(u8, name, "LOOP_ADAPTER")) return "/exports/legacy";
             return null;
         }
     };
-    try std.testing.expectEqual(@as(u8, 2), (try Options.parse(&DepthAlias{})).depth);
+    const leg = try Options.parse(&LegacyAlias{});
+    try std.testing.expectEqual(@as(u8, 2), leg.depth);
+    try std.testing.expectEqualStrings("/exports/legacy", leg.adapterDir().?);
+    try std.testing.expect(!leg.lora_fp32 and !leg.lora_decode_bf16);
     try std.testing.expectError(error.LoopNeedsTp2, validateTopology(o, 0, 4, null));
     try std.testing.expectError(error.LoopNeedsTp2, validateTopology(o, 2, 2, null));
     try validateTopology(o, 0, 2, "2");
