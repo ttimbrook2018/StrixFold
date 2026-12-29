@@ -374,6 +374,10 @@ pub const Model = struct {
         if (mode == .check and loop_mode != .stock) return error.DenseFuseLoopUnsupported;
     }
 
+    fn validateRoundIndexLoop(mode: index_rows.Mode, loop_mode: loop_adapter.Mode) !void {
+        if (mode == .check and loop_mode != .stock) return error.RoundIndexLoopUnsupported;
+    }
+
     pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, o: Options) !*Model {
         if (o.world != 2 and o.world != 4) return error.BadWorld; // TP2, or the four-node 2D split (prompt2d.zig)
         if (o.world == 4 and !gpu.features.world4) return error.BadWorld; // the 2D split is CUDA's
@@ -524,6 +528,7 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_ROUND_INDEX_ROWS needs a TP2 HIP build", .{});
             return error.BadSetting;
         }
+        try validateRoundIndexLoop(m.round_index, loop_mode);
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
         _ = try resolveCollFoldHcPre2();
@@ -2716,6 +2721,14 @@ test "TF_DS_DENSE_FUSE=check is refused on loop models" {
     try Model.validateDenseFuseLoop(.check, .stock);
     try Model.validateDenseFuseLoop(.on, .r5a);
     try Model.validateDenseFuseLoop(.off, .r5a);
+}
+
+test "TF_DS_ROUND_INDEX_ROWS=check is refused on loop models" {
+    try std.testing.expectError(error.RoundIndexLoopUnsupported, Model.validateRoundIndexLoop(.check, .r5a));
+    try std.testing.expectError(error.RoundIndexLoopUnsupported, Model.validateRoundIndexLoop(.check, .zero));
+    try Model.validateRoundIndexLoop(.check, .stock);
+    try Model.validateRoundIndexLoop(.split, .r5a);
+    try Model.validateRoundIndexLoop(.off, .r5a);
 }
 
 test "the longest plan text, every optional setting in it, fits Model.open's buffer" {

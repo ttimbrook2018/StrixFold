@@ -361,6 +361,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadWorld => "the native DeepSeek-V4.1 engine runs tensor parallel over two GPUs or the four nodes of the 2D split (CUDA builds): set TF_TP_WORLD=2, or 4 on CUDA",
         error.BadLoopDepth => "TF_DS_LOOP_DEPTH is 1 (stock, the default) or 2 (the R5-A loop adapter path)",
         error.DenseFuseLoopUnsupported => "TF_DS_DENSE_FUSE=check is not supported on depth-2 loop models; use 0 or 1, or disable the loop adapter",
+        error.RoundIndexLoopUnsupported => "TF_DS_ROUND_INDEX_ROWS=check is not supported on depth-2 loop models; use 0 or 1, or disable the loop adapter",
         error.BadLoopFlag => "TF_DS_LOOP_ZERO is 0 (an adapter, the default) or 1 (the zero-entry schedule at TF_DS_LOOP_DEPTH=2)",
         error.LoopNeedsAdapter => "TF_DS_LOOP_DEPTH=2 needs TF_DS_LOOP_ADAPTER=/path/to/r5a-000300, or TF_DS_LOOP_ZERO=1 for the zero-entry schedule",
         error.LoopNoAdapter, error.LoopIncompleteAdapter => "TF_DS_LOOP_ADAPTER needs loop.json, entry.safetensors, core/adapter.safetensors and coda/adapter.safetensors",

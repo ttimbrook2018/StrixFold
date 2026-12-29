@@ -96,6 +96,8 @@ are from a pair of Minisforum MS-S1 MAXes with the 1214 pack.
 
   `INDEX_TILE_SELECT=check` runs both ways only in rounds and layers where `tileTakes` selects tiles; short prompts that do not reach 2,048 tiles do not exercise it. It is slower, so never use it in a speed run. As with every key here, `serve.conf` must be the same file on both boxes.
 
+- **`ROUND_INDEX_ROWS=check` compares every index-selection visit on stock/depth-1 rounds.** On depth-2 loop models it is refused with `RoundIndexLoopUnsupported`, because per-visit references are not yet available; use `0` or `1`, or disable the loop adapter.
+
 - **`EXPERTS_SPLIT_ROWS=L,D` splits the experts' launch again in wide rounds.** A decode round runs an expert layer's
   gate, up and down products in one persistent launch (`EXPERTS_FUSED`). With few rows that is faster than two launches;
   with many rows it isn't, in layers whose experts all have 3 bits or more. From L rows a round those layers go back to
