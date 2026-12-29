@@ -171,5 +171,26 @@ The port preserves the v0.5 CUDA execution APIs and adds an offline EXL3 vision 
 The R5-A recurrent-depth loop schedule, `sushi-dsv41-loop-v1` adapter layout, shared-expert loop views, and
 LoopCD-Hidden design are adapted from
 [GaelicThunder/Kalibrated-Loop-DeepSeek-V4.1-2x-DGX-Spark](https://github.com/GaelicThunder/Kalibrated-Loop-DeepSeek-V4.1-2x-DGX-Spark)
-(Apache License 2.0, see [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)), ported to StrixFold's AMD HIP `gfx1151`
-engine from upstream PR #122 (`9d919f9d`).
+(source commit `68179767eee7f6a32ffd9c116a86dbd5b761965c`, Apache License 2.0, Copyright 2026 GaelicThunder;
+license text in [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)), and the `sushi-dsv41-loop-v1` format and
+Zig loop reference from [beamivalice/sushi](https://github.com/beamivalice/sushi) (PR #280, Beamsters) and R5-A
+training recipe by Jason Titus (`jasontitus`). None of the MIT-licensed DGX Spark patch series code listed in
+item 5 of upstream `NOTICE` is included in this AMD HIP `gfx1151` port. The upstream `NOTICE` file is reproduced
+verbatim in `NOTICE` and below:
+
+```text
+Kalibrated Loop — DeepSeek-V4.1-Flash-1017 Recurrent-Depth Looping on 2x DGX Spark
+Copyright 2026 GaelicThunder
+
+1. R5-A@300 Loop Adapter Weights & Recurrent-Depth Training Recipe — Jason Titus (jasontitus)
+   https://github.com/jasontitus/dsv41-loop-eval , https://github.com/jasontitus/mlx-stq-trainer
+2. sushi-dsv41-loop-v1 Format & Zig Loop Reference (PR #280) — Beamsters (beamivalice)
+   https://github.com/beamivalice/sushi
+3. TensorFold — Ash Hart (ashhart), Apache-2.0 (https://github.com/ashhart/TensorFold)
+4. Native Zig DeepSeek-V4.1 TP2 CUDA Engine & BLACKFOLD — Bertholomus AI / Blackwellboy, Apache-2.0
+   https://github.com/bertholomus/TensorFold (branch deepseek-v41-zig)
+5. 2x DGX Spark Patch Series — MiaAI-Lab, MIT (not included in this HIP loop port)
+6. Python TensorFold deepseek-v41-tp2 Branch — JJ Eaton (jayleaton) and Luis Catacora (lucataco)
+7. Base Model / EXL3 / Keys — DeepSeek-AI, LibertAIDAI, drowzeys
+8. Community Discovery / Spotlight — Ivan Fioravanti
+```
