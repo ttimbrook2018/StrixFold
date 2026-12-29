@@ -945,7 +945,7 @@ pub const Model = struct {
         // rank caches) and serve.conf's hash, each a 16-hex prefix; the KV caches' formats; strict mode
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
         var ob: [128]u8 = undefined;
-        id.plan = try planText(buf, .{
+        id.plan = try planTextLoop(buf, .{
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
             .graphs = o.graphs,
@@ -982,7 +982,19 @@ pub const Model = struct {
         return tri_hc.inline_mix;
     }
 
+    /// planText plus the depth-2 loop suffix (`loop=...`); nothing appended at depth 1 (stock text unchanged).
+    pub fn planTextLoop(buf: []u8, p: PlanParts) ![]u8 {
+        const base = try planText(buf, p);
+        var lb: [160]u8 = undefined;
+        const lp = try p.loop.planSuffix(&lb);
+        if (lp.len == 0) return base;
+        if (base.len + lp.len > buf.len) return error.NoSpaceLeft;
+        @memcpy(buf[base.len..][0..lp.len], lp);
+        return buf[0 .. base.len + lp.len];
+    }
+
     pub const PlanParts = struct {
+        loop: loop_adapter.Options = .{}, // " loop=..." appended by planTextLoop; nothing at depth 1
         drafts: bool,
         engram: bool,
         graphs: bool,
@@ -1007,8 +1019,7 @@ pub const Model = struct {
         engram_pipe: bool = false,
         moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC: " prefill_moe_atomic=1" when on (opt-in, default off; not run-to-run deterministic)
         reply_states: bool = false, // TF_DS_REPLY_STATES: " reply_states=1" before head_argmax, only when on
-        head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" before loop, only when not the default
-        loop: loop_adapter.Options = .{}, // " loop=..." last: nothing at depth 1, so the stock text is unchanged
+        head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" last, only when not the default
     };
 
     pub const plan_text_max = 768; // the longest planText, every optional setting (incl. depth-2 loop) in it
@@ -1029,9 +1040,7 @@ pub const Model = struct {
             .off => " head_argmax=0",
             .check => " head_argmax=check",
         };
-        var lb: [160]u8 = undefined;
-        const lp = try p.loop.planSuffix(&lb);
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -1040,7 +1049,6 @@ pub const Model = struct {
             p.index_rows.suffix(), mk_tok, if (p.engram_pipe) " engram_pipe=1" else "", if (p.moe_atomic) " prefill_moe_atomic=1" else "",
             if (p.reply_states) " reply_states=1" else "",
             ha,
-            lp,
         });
     }
 
@@ -2493,18 +2501,18 @@ test "loop depth 1 keeps the stock plan and sf-disk identity; depth 2 names its 
     try std.testing.expectEqualStrings(stock, try Model.planText(&d1_buf, p));
     var zero_buf: [512]u8 = undefined;
     p.loop = .{ .depth = 2, .zero = true, .dir = "/exports/ignored-by-zero" };
-    const zero = try Model.planText(&zero_buf, p);
+    const zero = try Model.planTextLoop(&zero_buf, p);
     try std.testing.expectEqualStrings(stock ++ " loop=2 loop_mode=zero", zero);
     var r5a_buf: [512]u8 = undefined;
     var want_buf: [512]u8 = undefined;
     p.loop = .{ .depth = 2, .dir = "/exports/r5a-000300", .cd_omega = 0.3, .lora_fp32 = true, .lora_decode_bf16 = true };
-    const r5a = try Model.planText(&r5a_buf, p);
+    const r5a = try Model.planTextLoop(&r5a_buf, p);
     const adapter = std.hash.Wyhash.hash(0, "/exports/r5a-000300");
     const omega = @as(u32, @bitCast(@as(f32, 0.3)));
     const want = try std.fmt.bufPrint(&want_buf, "{s} loop=2 loop_mode=r5a loop_adapter={x:0>16} loop_cd={x:0>8} lora_fp32=1 lora_decode_bf16=1", .{ stock, adapter, omega });
     try std.testing.expectEqualStrings(want, r5a);
     p.loop = .{ .depth = 2 };
-    try std.testing.expectError(error.LoopNeedsAdapter, Model.planText(&r5a_buf, p));
+    try std.testing.expectError(error.LoopNeedsAdapter, Model.planTextLoop(&r5a_buf, p));
     p.loop = .{ .depth = 1, .dir = "/exports/r5a-000300", .zero = true };
     // sf-disk's namespace and chain seed: depth 1 is byte-identical to stock
     const a = std.testing.allocator;
@@ -2545,7 +2553,7 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
     var gb: [128]u8 = undefined;
     const id16 = "0123456789abcdef";
     var buf: [Model.plan_text_max]u8 = undefined;
-    const text = try Model.planText(&buf, .{
+    const text = try Model.planTextLoop(&buf, .{
         .drafts = false,
         .engram = false,
         .graphs = false,

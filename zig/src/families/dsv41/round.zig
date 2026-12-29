@@ -34,6 +34,7 @@ const sampling = @import("sampling.zig");
 const loop_resident = @import("loop_resident.zig");
 const loop_lora = @import("loop_lora.zig");
 const loop_ops = @import("loop_ops.zig");
+const round_graph = @import("round_graph.zig");
 
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
@@ -980,12 +981,8 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
-    if (lora) |l| if (l.wo_b.a != 0 or l.fused.wo_b.a != 0) try prompt.loopWoB(e, ch, lx, l, rd.u, uw, rd.attnOut(e), c.hidden, R);
-    // the prefetch behind wo_b (8 MiB): ffn mix, router, and shared expert (LoRA, Layer.shared, or grouped).
-    const sg = if (lora) |l| linearBytes(l.sh_gate) else if (lay.shared) |sf| linearBytes(sf.w1) else lay.experts.shared_gate;
-    const su = if (lora) |l| linearBytes(l.sh_up) else if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
-    const sd = if (lora) |l| linearBytes(l.sh_down) else if (lay.shared) |sf| linearBytes(sf.w2) else lay.experts.shared_down;
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sg, su, sd }, prefetch_budget / 2, true);
+    // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
+    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2, true);
 }
 
 /// A compressed layer's kv source work: compressor latent (RMSNorm / pair sum) and indexer keys to FP4 caches.
@@ -1269,7 +1266,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
             // a candidate round's kernel launch carries `want`, so its captures are keyed by it too
             const want: u8 = if (head == @intFromEnum(HeadMode.candidates) or head == @intFromEnum(HeadMode.check_candidates)) rd.want else 0;
             // Any stretch reaching core or coda runs different kernels/LoRA at depth 2 and needs a distinct graph key.
-            const mode: u8 = loopGraphMode(loop, end);
+            const mode: u8 = round_graph.loopGraphMode(loop, end);
             try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .head = head, .want = want, .mode = mode }, e, rd, ch, cs, rings, loop, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, loop, &cy, li, end, probe);
@@ -1445,6 +1442,10 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             break :blk lp.passRing(l) orelse return error.LoopNoPassRing;
         } else rings[l];
         try attention(e, rd, ch, cs, ring, &sh, l, v.lora, &lx);
+        if (v.lora) |lp| {
+            if (lp.wo_b.a != 0 or lp.fused.wo_b.a != 0) try prompt.loopWoB(e, ch, &lx, lp, rd.u, lay.groups * lay.wo_a[0].n, rd.attnOut(e), c.hidden, R);
+            try rd.prefetch(e, &.{ linearBytes(lp.sh_gate), linearBytes(lp.sh_up), linearBytes(lp.sh_down) }, prefetch_budget / 2, true);
+        }
         try rd.mark(e, .attn);
         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries
@@ -1853,20 +1854,4 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     try std.testing.expectError(error.CollectiveFailed, rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 9)));
     try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @backingInt(coll.Reason.device_fault) } });
     try std.testing.expect(rd.pf_pending == null);
-}
-
-/// Graph key mode byte for stretch `[li, end)`: prelude stretches share stock graphs; core and coda stretches split.
-fn loopGraphMode(loop: ?*const loop_resident.Loop, end: usize) u8 {
-    return if (loop) |lp| (if (end > lp.core[0]) @as(u8, 0x80) else 0) else 0;
-}
-
-test "loopGraphMode separates both core and coda-only stretches from stock graphs" {
-    const lp: loop_resident.Loop = .{ .mode = .r5a, .core = .{ 24, 36 }, .coda = .{ 36, 40 }, .scale = 2.0, .digest = 0, .k = undefined };
-    // Prelude stretch [0, 14) shares stock graph key
-    try std.testing.expectEqual(@as(u8, 0), loopGraphMode(&lp, 14));
-    try std.testing.expectEqual(@as(u8, 0), loopGraphMode(&lp, 24));
-    // Core-containing stretch [14, 40) and coda-only stretch [36, 40) both get distinct loop graph key 0x80
-    try std.testing.expectEqual(@as(u8, 0x80), loopGraphMode(&lp, 36));
-    try std.testing.expectEqual(@as(u8, 0x80), loopGraphMode(&lp, 40));
-    try std.testing.expectEqual(@as(u8, 0), loopGraphMode(null, 40));
 }
