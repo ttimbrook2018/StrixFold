@@ -294,7 +294,7 @@ fn gemmFn(stream: gpu.Stream, l: weights.Linear, xh: u64, out: u64, out_type: tr
     try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((l.n / 128) * ((m + bm - 1) / bm)) }, .block = .{ .x = 256 } }, stream, &args);
 }
 
-/// Opt-in shared-expert matmul (not bit-exact with unpack + tri_markov.matmul): prefers exl3.shared_gemm (k2 4/6).
+/// Opt-in shared-expert matmul (os % 4 == 0, m >= 1; not bit-exact): prefers exl3.shared_gemm k2 4/6.
 pub fn matmulShared(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x: u64, x_dtype: DType, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize, m: usize) !void {
     try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
     const tile = k.bm_override orelse gemmTile(l.n, m);

@@ -45,9 +45,9 @@ fn fwht128(v: *[128]f64) void {
 
 /// Independent CPU MUL1 decode matching exl3.hip strips layout into W_q [K, N] fp16 bits.
 fn cpuUnpackMul1(words: []const u32, k: usize, n: usize, k2: usize, out_w: []u16) void {
-    const K = k2 / 2;
+    const bits_per_val = k2 / 2;
     const tw: usize = 4 * k2;
-    const tb: usize = 256 * K;
+    const tb: usize = 256 * bits_per_val;
     const kt_max = k / 16;
     const nt_max = n / 16;
     const stride_k = 8 * tw;
@@ -63,7 +63,7 @@ fn cpuUnpackMul1(words: []const u32, k: usize, n: usize, k2: usize, out_w: []u16
                 const rem = r & 1;
                 for (0..16) |c| {
                     const p = 32 * (c & 7) + 8 * q + 4 * (c >> 3) + 2 * h + rem;
-                    const s = ((p + 1) * K + tb - 16) % tb;
+                    const s = ((p + 1) * bits_per_val + tb - 16) % tb;
                     const wi = s >> 5;
                     const o: u5 = @intCast(s & 31);
                     const w0 = tile[wi];
@@ -150,10 +150,13 @@ const SyntheticLin = struct {
     fn init(gpa: std.mem.Allocator, d: *const gpu.Driver, k: usize, n: usize, k2: usize, seed: u64) !SyntheticLin {
         const n_words = (n / 128) * (k / 16) * 8 * (4 * k2);
         const words_h = try gpa.alloc(u32, n_words);
+        errdefer gpa.free(words_h);
         for (words_h, 0..) |*w, i| w.* = @truncate(mix(seed ^ (i *% 0x9e3779b1)));
         const suh_h = try gpa.alloc(u16, k);
+        errdefer gpa.free(suh_h);
         for (suh_h, 0..) |*v, i| v.* = if ((mix(seed + 17 + i) & 1) == 0) 0x3c00 else 0xbc00;
         const svh_h = try gpa.alloc(u16, n);
+        errdefer gpa.free(svh_h);
         for (svh_h, 0..) |*v, i| {
             const r = @as(f32, @floatFromInt(@as(i32, @intCast(mix(seed + 99 + i) % 1000)) - 500)) / 500.0;
             const s: f16 = @floatCast(if (r >= 0) 0.5 + r else -0.5 + r);
