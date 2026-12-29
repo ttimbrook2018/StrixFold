@@ -2,6 +2,7 @@
 //! device-fault state. Named Driver, as the CUDA runtime's handle is, so the family's `d: *const Driver` is unchanged.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("abi.zig");
 
 pub const Error = error{
@@ -88,6 +89,12 @@ pub const Driver = struct {
         };
         const d: Driver = .{ .lib = lib, .api = api, .properties = properties };
         try d.check(api.hipInit(0), "hipInit");
+        // Pin NODELETE after hipInit so Driver.close cannot unmap libamdhip64 before exit handlers run.
+        if (builtin.os.tag == .linux and builtin.link_libc and builtin.abi != .musl) {
+            const path_c = std.posix.toPosixPath(path) catch return error.DriverUnavailable;
+            const pin = std.c.dlopen(&path_c, std.c.RTLD{ .LAZY = true, .NODELETE = true }) orelse return error.DriverUnavailable;
+            _ = std.c.dlclose(pin);
+        }
         return d;
     }
 
