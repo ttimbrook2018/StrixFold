@@ -87,6 +87,7 @@ pub fn main(init: std.process.Init) !u8 {
         .sampling = try sampling(a, io, dir, args),
         .environ = init.environ_map,
         .started = started,
+        .raw_exit = opened.raw_exit,
     });
     leaving = opened.raw_exit;
     return code;
