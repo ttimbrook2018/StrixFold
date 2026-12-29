@@ -136,7 +136,7 @@ names the source commit and its author in the message. Thanks to everyone below.
 | bertholomus a6fed17ee | bertholomus | A kept state the lanes would refuse is passed over for an earlier one; each refusal says why |
 | bertholomus 33b521d7d | bertholomus | A follower whose GPU failed for good stops at once, so rank 0 stops too (rewritten for HIP) |
 | ashhart 4ded1802d (part) | Jay Leaton | `SCHEMA_PROMPT`: a request's `response_format` schema shown in its prompt as DeepSeek's encoder writes it, "## Response Format" (off by default) |
-| Kalibrated-Loop `68179767eee7f6a32ffd9c116a86dbd5b761965c` | GaelicThunder (with Beamsters `beamivalice/sushi` PR #280 and Jason Titus; see `NOTICE`) | R5-A recurrent-depth loop (depth 2, `sushi-dsv41-loop-v1`, shared-expert loop views, LoopCD-Hidden), rewritten for StrixFold's AMD HIP `gfx1151` engine |
+| Kalibrated-Loop `68179767eee7f6a32ffd9c116a86dbd5b761965c` | GaelicThunder (upstream Kalibrated source); Jason Titus (`jasontitus`, R5-A@300 weights/recipe and `sushi` PR #280); Beamsters (`beamivalice`, `sushi` repo carrying PR #280 forward); see verbatim `NOTICE` | R5-A recurrent-depth loop (depth 2, `sushi-dsv41-loop-v1`, shared-expert loop views, LoopCD-Hidden), rewritten for StrixFold's AMD HIP `gfx1151` engine |
 
 Our own changes made while porting: each half of a split prompt chunk passes its own positions to the replay cut
 (needed once the cut uploads positions); and tests for the memo's exactness on DeepSeek-shaped tokenizers.

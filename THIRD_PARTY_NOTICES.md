@@ -173,10 +173,13 @@ LoopCD-Hidden design are adapted from
 [GaelicThunder/Kalibrated-Loop-DeepSeek-V4.1-2x-DGX-Spark](https://github.com/GaelicThunder/Kalibrated-Loop-DeepSeek-V4.1-2x-DGX-Spark)
 (source commit `68179767eee7f6a32ffd9c116a86dbd5b761965c`, Apache License 2.0, Copyright 2026 GaelicThunder;
 license text in [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)), and the `sushi-dsv41-loop-v1` format and
-Zig loop reference from [beamivalice/sushi](https://github.com/beamivalice/sushi) (PR #280, Beamsters) and R5-A
-training recipe by Jason Titus (`jasontitus`). None of the MIT-licensed DGX Spark patch series code listed in
-item 5 of upstream `NOTICE` is included in this AMD HIP `gfx1151` port. The upstream `NOTICE` file is reproduced
-verbatim in `NOTICE` and below:
+Zig loop reference from [beamivalice/sushi](https://github.com/beamivalice/sushi) PR #280 and R5-A training recipe
+by Jason Titus (`jasontitus`): GitHub records PR #280 as authored by `jasontitus` in Beamsters' (`beamivalice`) `sushi`
+repository (closed unmerged, with Beamsters carrying the line forward; upstream Kalibrated's own `NOTICE` item 2 credits
+Beamsters for PR #280, preserved verbatim in root `NOTICE`). R5-A@300 adapter weights are by Jason Titus as credited in
+upstream `NOTICE`. None of the MIT-licensed DGX Spark patch series code listed in item 5 of upstream `NOTICE` is included
+in this AMD HIP `gfx1151` port. The upstream `NOTICE` file is reproduced verbatim in root `NOTICE`; the credit summary
+below is abridged:
 
 ```text
 Kalibrated Loop — DeepSeek-V4.1-Flash-1017 Recurrent-Depth Looping on 2x DGX Spark
