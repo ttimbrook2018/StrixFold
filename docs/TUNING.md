@@ -263,7 +263,7 @@ Key tradeoffs and caveats:
   1.0 and seed-44 linear `p95` rose 523.6 s -> 822.6 s even as seed-44 `max` fell 1,023 s -> 842 s), and Agentic19
   saves a mean of −1,052 s per task of per-task `wall_s` (per-task means 2,536 s -> 1,484 s = sum/19; sums of per-task
   `wall_s` across overlapping `c=16` requests were 48,183 s -> 28,202 s, difference of sums −19,981 s; pooled linear
-  `p95` 3,722 s -> 2,402 s; elapsed batch wall `batch_wall_s` was not recorded, so neither summed task-seconds nor this mean
+  `p95` 3,722 s -> 2,402 s; elapsed batch wall `batch_wall_s` was not included in the published bundle (raw on-host summaries recorded 4,476.5 / 4,337.1 / 2,456.9 s for `stock`/`d1`/`d2` on historical runs), so neither summed task-seconds nor this mean
   is elapsed batch wall time) while raising `finished_cleanly` from `9/19` to `16/19`.
 - **Agentic19 details:** `passed` is hidden-holdout (`public_passed` 14/14/18 for `stock`/`d1`/`d2`). `d2` also
   reduces errored/timeout tasks (6 -> 2 errors, 2 -> 1 timeouts; `csv_rfc4180_streaming` timed out on all 3 arms);
