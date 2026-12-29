@@ -148,7 +148,7 @@ pub const Store = struct {
         return s.findSealedMode(prompt, spans, starts, null);
     }
 
-    /// find for a prompt of a wanted mode (`true`: looped, `false`: stock, null: any): a state of another mode is skipped.
+    /// find for a wanted mode (`true`: looped, `false`: stock, null: any): skips states of the other mode.
     pub fn findSealedMode(s: *Store, prompt: []const u32, spans: []const KeySpan, starts: []const u32, want_mode: ?bool) ?*Entry {
         var best: ?*Entry = null;
         var i: usize = 0;

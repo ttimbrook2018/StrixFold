@@ -636,11 +636,16 @@ pub const Chunk = struct {
                 wo_k += wo.k;
             };
             max_xk = @max(max_xk, wo_k);
-            // the loop's shared views (loopSharedTotal) run the experts-table shared expert via exl3_prefill.matmul.
+            // the loop's shared views (loopSharedTotal) run via matmulShared; size unpack when gemm misses.
             if (loop_r5a and lay.shared == null) {
                 const xp = &lay.experts;
                 for (xp.shared_k2) |k2| {
-                    if (k2 != 0 and (e.pf.gemm[k2][0] == null or e.pf.gemm[k2][1] == null)) {
+                    if (k2 == 0) continue;
+                    const miss = k2 >= e.pf.gemm.len or
+                        ((e.pf.shared_gemm[k2][0] == null and e.pf.gemm[k2][0] == null) or
+                        (e.pf.shared_gemm[k2][1] == null and e.pf.gemm[k2][1] == null));
+                    if (miss) {
+                        need_unpack = true;
                         max_kn = @max(max_kn, @as(usize, xp.dims) * xp.width);
                         max_kn = @max(max_kn, @as(usize, xp.down_k) * xp.down_n);
                     }

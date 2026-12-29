@@ -279,7 +279,7 @@ fn resolveLoopPolicyFor(mode: []const u8, thinking: bool, effort: ?[]const u8) u
     if (std.ascii.eqlIgnoreCase(mode, "effort")) return if (thinking and isHighEffort(effort)) 0 else 1;
     if (std.ascii.eqlIgnoreCase(mode, "think")) return if (!thinking or isLowEffort(effort)) 1 else 2;
     if (std.ascii.eqlIgnoreCase(mode, "effort_think")) return if (thinking and isHighEffort(effort)) 2 else 1;
-    return 0;
+    return 1; // unknown non-empty policy: fail-closed (off)
 }
 
 /// A refusal made in the scratch arena, copied into the request's before that arena goes.

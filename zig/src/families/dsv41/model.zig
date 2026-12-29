@@ -699,7 +699,21 @@ pub const Model = struct {
             for (c.engram_layers.slice()) |l| if (l >= c.layers / 2) return error.SplitEngramPastCut;
         }
         const caps = chunkCapsFor(m.split_min, m.prefill_chunk); // (the handshake's chunk_caps)
-        // the loop's shared-expert views (r5a) go through exl3_prefill.matmul: Chunk.init sizes its unpack workspace
+        // the loop's shared views (r5a) go through matmulShared: validate shared_k2 before Chunk.init
+        if (loop_mode == .r5a) {
+            for (m.w.layers) |lay| {
+                if (lay.shared != null) continue;
+                for (lay.experts.shared_k2) |k2| {
+                    if (k2 == 0) continue;
+                    const supported = k2 < m.eng.pf.gemm.len and
+                        (m.eng.pf.shared_gemm[k2][0] != null or m.eng.pf.gemm[k2][0] != null or m.eng.pf.unpack[k2][2] != null);
+                    if (!supported) {
+                        std.log.err("loop: layer {d} shared_k2={d} unsupported by loaded HIP kit", .{ lay.idx, k2 });
+                        return error.UnsupportedLoopSharedK2;
+                    }
+                }
+            }
+        }
         prompt.loop_r5a = loop_mode == .r5a;
         errdefer prompt.loop_r5a = false;
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
@@ -724,8 +738,8 @@ pub const Model = struct {
                 .ring_bytes = m.eng.ringBytes(),
                 .anchor_rows = caps[0],
                 .cd_omega = m.loop.cd_omega,
-                .fused = loop_lora.fusedFromEnv(),
-                .decode_bf16 = loop_lora.decodeBf16FromEnv(),
+                .fused = !m.loop.lora_fp32,
+                .decode_bf16 = m.loop.lora_decode_bf16,
             };
             const dev = loop_resident.Device{ .d = d, .stream = m.stream, .arena = &m.arena, .k = m.loop_k orelse return error.LoopNotImplemented, .layers = m.w.layers };
             m.loop_resident = try loop_resident.upload(gpa, loop_mode, if (m.loop_host) |*h| h else null, loop_dims, dev, sh);
@@ -997,7 +1011,7 @@ pub const Model = struct {
         loop: loop_adapter.Options = .{}, // " loop=..." last: nothing at depth 1, so the stock text is unchanged
     };
 
-    pub const plan_text_max = 640; // the longest planText, every optional setting in it
+    pub const plan_text_max = 768; // the longest planText, every optional setting (incl. depth-2 loop) in it
 
     /// The handshake's plan text (identity), in `buf`.
     pub fn planText(buf: []u8, p: PlanParts) ![]u8 {
@@ -2557,8 +2571,10 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .moe_atomic = true,
         .reply_states = true,
         .head_argmax = .check,
+        .loop = .{ .depth = 2, .dir = "/exports/r5a-000300", .cd_omega = 0.3, .lora_fp32 = true, .lora_decode_bf16 = true },
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check"));
+    try std.testing.expect(std.mem.indexOf(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check loop=2 loop_mode=r5a loop_adapter=") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, " lora_fp32=1 lora_decode_bf16=1"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

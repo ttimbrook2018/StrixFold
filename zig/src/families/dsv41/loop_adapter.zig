@@ -1,4 +1,4 @@
-//! R5-A loop-adapter configuration, validation, and plan identity (depth 1 is stock).
+//! R5-A loop-adapter configuration, validation, and plan identity (depth 1 is stock; Kalibrated / sushi-dsv41-loop-v1).
 const std = @import("std");
 
 pub const host = @import("loop_adapter_host.zig");
@@ -21,7 +21,7 @@ pub const Options = struct {
     lora_decode_bf16: bool = false, // TF_DS_LORA_DECODE_BF16=1: bf16_t decode LoRA kernels (handshake-verified)
     resolved_digest: ?u64 = null, // opened adapter content digest; null before admission
 
-    /// The environment, with TF_DS_LOOP_* primary and LOOP_* / DSV41_LOOP_* as fallback aliases.
+    // The environment, with TF_DS_LOOP_* primary and LOOP_* / DSV41_* direct-launch engine aliases.
     pub fn fromEnv() !Options {
         return parse(Env{});
     }
@@ -44,7 +44,9 @@ pub const Options = struct {
     }
 
     fn first(ctx: anytype, names: []const [:0]const u8) ?[]const u8 {
-        for (names) |name| if (ctx.get(name)) |v| return v;
+        for (names) |name| if (ctx.get(name)) |v| {
+            if (v.len != 0) return v;
+        };
         return null;
     }
 
@@ -219,6 +221,18 @@ test "LoopCD omega values must be finite" {
     try std.testing.expectError(error.BadLoopCdOmega, parseOmega("nan"));
     try std.testing.expectError(error.BadLoopCdOmega, parseOmega("inf"));
     try std.testing.expectError(error.BadLoopCdOmega, parseOmega("nope"));
+}
+
+test "primary empty env falls through to fallback alias" {
+    const ctx = struct {
+        fn get(_: *const @This(), name: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, name, "TF_DS_LOOP_DEPTH")) return "";
+            if (std.mem.eql(u8, name, "LOOP_DEPTH")) return "2";
+            return null;
+        }
+    }{};
+    const o = try Options.parse(&ctx);
+    try std.testing.expectEqual(@as(u8, 2), o.depth);
 }
 
 test "TF_DS_LOOP_* takes precedence over aliases, LoRA modes enter depth-2 handshake, and depth 2 requires TP2" {
