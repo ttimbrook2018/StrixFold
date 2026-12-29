@@ -20,6 +20,7 @@ const ops_mod = dsv41.ops;
 const hip_load = dsv41.hip_load;
 const sampling = dsv41.sampling;
 const Blas = dsv41.blas.Blas;
+const exl3_gemm_test = @import("exl3_gemm_test.zig");
 
 const Fail = error{CheckFailed};
 
@@ -31,12 +32,12 @@ const Receipt = struct {
     detail: [1536]u8 = undefined,
     detail_len: usize = 0,
 
-    fn note(r: *Receipt, comptime fmt: []const u8, args: anytype) void {
+    pub fn note(r: *Receipt, comptime fmt: []const u8, args: anytype) void {
         const s = std.fmt.bufPrint(r.detail[r.detail_len..], fmt, args) catch return;
         r.detail_len += s.len;
     }
 
-    fn expect(r: *Receipt, ok: bool, comptime fmt: []const u8, args: anytype) Fail!void {
+    pub fn expect(r: *Receipt, ok: bool, comptime fmt: []const u8, args: anytype) Fail!void {
         if (ok) return;
         r.note(" FAILED: " ++ fmt, args);
         return error.CheckFailed;
@@ -1273,6 +1274,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);
+    try r.run("exl3_gemm_k4_k6", exl3_gemm_test.check, &env);
     for (crosses.items) |spec| {
         const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadCross; // --cross LABEL=DIR
         const cx: Cross = .{ .e = &env, .io = io, .label = spec[0..eq], .dir = spec[eq + 1 ..] };
