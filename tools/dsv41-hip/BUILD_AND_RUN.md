@@ -31,7 +31,14 @@ The AMD Triton kit (the auxiliary kernels compiled ahead of time) is built once 
 cd ~/tfp/src/TensorFold            # your clone of this repository
 tools/dsv41-hip/zig_build.sh install                                   # CPU tools: tf-dsv41-rank-cache, tf-dsv41-check (no CUDA)
 tools/dsv41-hip/zig_build.sh test test-dsv41-hip-host native-hip dsv41-hip-gpu-test -Dhip-triton-kit=$HOME/tfp/tri/kit/gfx1151
-tools/dsv41-hip/run_gpu_tests.sh                                       # GPU smoke / ABI / glue tests, under the GPU lock
+tools/dsv41-hip/run_gpu_tests.sh                                       # GPU smoke / ABI / glue / loop tests, under the GPU lock
+```
+Without fixtures, `tf-dsv41-hip-loop-test` runs only synthetic checks and skips the 26 reference fixture cases.
+To generate and require all loop reference fixtures (using pinned `numpy==2.3.5`):
+```
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 -B tools/dsv41-hip/gen_pr3_loop_fixtures.py --out /tmp/loop-fixtures
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 -B tools/dsv41-hip/gen_pr7_loopcd_fixtures.py --out /tmp/loop-fixtures
+TF_DS_LOOP_TEST_FIXTURES=/tmp/loop-fixtures REQUIRE_LOOP_FIXTURES=1 tools/dsv41-hip/run_gpu_tests.sh
 ```
 The `dsv41-hip-gpu-test` step also builds the collectives test, `zig-out/native-hip/test/tf-dsv41-coll-check`.
 `coll_fault_matrix.sh` runs it through the link's fault cases (peer killed, stalled, mismatched, aborted, corrupted)
