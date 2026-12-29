@@ -1022,7 +1022,7 @@ pub const Model = struct {
         head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" last, only when not the default
     };
 
-    pub const plan_text_max = 768; // the longest planText, every optional setting (incl. depth-2 loop) in it
+    pub const plan_text_max = 1024; // the longest planText, every optional setting (incl. depth-2 loop) in it
 
     /// The handshake's plan text (identity), in `buf`.
     pub fn planText(buf: []u8, p: PlanParts) ![]u8 {

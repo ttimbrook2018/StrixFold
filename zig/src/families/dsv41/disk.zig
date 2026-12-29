@@ -185,6 +185,25 @@ pub const Disk = struct {
         d.gpa.destroy(d);
     }
 
+    fn passKey(d: *Disk, loop: bool) Key {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(&d.h0);
+        h.update(if (loop) "loop" else "stock");
+        return h.finalResult();
+    }
+
+    fn noteModeRefusal(d: *Disk, ids: []const u8, spans: []const image_key.KeySpan, loop: bool, k_max: u32) void {
+        if (d.m.rank != 0 or k_max == 0) return;
+        const hashes = d.gpa.alloc(Key, k_max) catch return;
+        defer d.gpa.free(hashes);
+        chainKeys(passKey(d, !loop), ids, spans, hashes);
+        if (d.tier.longest(hashes, 0, k_max)) |k| {
+            d.tier.line("event=peek result=refused requested={s} other={s} tokens={d}", .{
+                if (loop) "loop" else "stock", if (loop) "stock" else "loop", k * block_tokens,
+            });
+        }
+    }
+
     /// A prompt pass begins on key ids `ids` with pictures `spans` (rank 1: as rank 0 sent them): its blocks' keys.
     pub fn beginPass(d: *Disk, ids: []const u8, spans: []const image_key.KeySpan, loop: bool) void {
         const n = ids.len / 4 / block_tokens;
@@ -193,11 +212,9 @@ pub const Disk = struct {
             return;
         };
         // Both modes are domain-separated from the untagged key: pre-upgrade states match neither, so nothing resumes.
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update(&d.h0);
-        h.update(if (loop) "loop" else "stock");
-        const h0 = h.finalResult();
+        const h0 = passKey(d, loop);
         chainKeys(h0, ids, spans, d.chain.items);
+        if (n > 0 and d.tier.longest(d.chain.items, 0, @intCast(n)) == null) noteModeRefusal(d, ids, spans, loop, @intCast(n));
         d.passing = true;
         d.streaming = false;
         d.streamed = 0;
