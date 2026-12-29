@@ -330,6 +330,7 @@ pub const Round = struct {
     lora_prefetch_gate: ?[2]u64 = null,
     lora_prefetch_up: ?[2]u64 = null,
     lora_prefetch_down: ?[2]u64 = null,
+    // the attention side stream (useAttnSide, TF_DS_ATTN_SIDE): a compressed layer's kv source work beside q's linears
     cside: ?gpu.Stream = null,
     cfork: ?gpu.Event = null,
     cjoin: ?gpu.Event = null,
@@ -984,7 +985,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
-    // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert's gate
+    // the prefetch behind wo_b (8 MiB): ffn mix, router, and shared expert (Layer.shared or grouped trellises)
     const ranges = woPrefetchRanges(lay, c, rd.lora_prefetch_gate, rd.lora_prefetch_up, rd.lora_prefetch_down);
     try rd.prefetch(e, &ranges, prefetch_budget / 2, true);
 }
