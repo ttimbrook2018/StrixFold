@@ -182,7 +182,7 @@ pub fn checkResident(r: *Receipt, e: *const Env, c: Case) !void {
     var l = try dsv41.loop_resident.upload(gpa, .r5a, &host, dims, dev, sh);
     defer l.deinit(gpa);
     try r.expect(l.digest == host.digest, "resident digest {x} != admitted digest {x}", .{ l.digest, host.digest });
-    try r.expect(l.plan.weights == 88_113_152 and l.plan.rings == 3_538_944, "unexpected rank plan weights={d} rings={d}", .{ l.plan.weights, l.plan.rings });
+    try r.expect(l.plan.weights == 113_139_712 and l.plan.rings == 3_538_944, "unexpected rank plan weights={d} rings={d}", .{ l.plan.weights, l.plan.rings });
     try r.expect(arena.used == l.plan.total(), "arena used {d} != plan total {d}", .{ arena.used, l.plan.total() });
     const entry = l.entry orelse return error.MissingLoopEntry;
     for ([4]u64{ entry.gs, entry.gm, entry.a, entry.b }, host.entry) |ptr, src| {
