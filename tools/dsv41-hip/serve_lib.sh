@@ -21,13 +21,14 @@ serve_load() {
   for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT; do eval "$v=\"${!v}\""; done
   ROCM_PATH_HASH=
   if [ -n "$ROCM_PATH" ]; then
+    local home_p=$(cd -- "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")
     ROCM_PATH=${ROCM_PATH//\$HOME/$HOME}
     ROCM_PATH=${ROCM_PATH//\$\{HOME\}/$HOME}
     case "$ROCM_PATH" in /*) ;; *) die "ROCM_PATH must be an absolute path (or \$HOME/...): $ROCM_PATH";; esac
     ROCM_PATH=$(cd -- "$ROCM_PATH" 2>/dev/null && pwd -P) || die "ROCM_PATH does not exist: $ROCM_PATH"
     [ -d "$ROCM_PATH/lib" ] || die "ROCM_PATH has no lib/: $ROCM_PATH"
     local rocm_norm=$ROCM_PATH
-    case "$rocm_norm" in "$HOME"|"$HOME"/*) rocm_norm="\$HOME${rocm_norm#"$HOME"}";; esac
+    case "$rocm_norm" in "$home_p"|"$home_p"/*) rocm_norm="\$HOME${rocm_norm#"$home_p"}";; esac
     ROCM_PATH_HASH=$(printf '%s' "$rocm_norm" | sha256sum | cut -c1-16)
   fi
   PROMPT_DISK_GIB=${PROMPT_DISK_GIB:-0}

@@ -2325,12 +2325,12 @@ test "split index rows leave the original plan intact when off and isolate both 
 test "TF_DS_ROCM_ROOT_HASH enters planText only when set, keeping default stock identity unchanged" {
     var gb: [128]u8 = undefined;
     const gather = try Model.gatherOrder(&gb, 256, true, false);
-    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false };
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false, .rocm_root = "0123456789abcdef" };
     var a: [Model.plan_text_max]u8 = undefined;
     var b: [Model.plan_text_max]u8 = undefined;
-    const off = try Model.planText(&a, p);
-    try std.testing.expect(std.mem.indexOf(u8, off, "rocm_root=") == null);
-    p.rocm_root = "0123456789abcdef";
-    const on = try Model.planText(&b, p);
+    const on = try Model.planText(&a, p);
     try std.testing.expect(std.mem.endsWith(u8, on, " rocm_root=0123456789abcdef"));
+    p.rocm_root = "";
+    const off = try Model.planText(&b, p);
+    try std.testing.expect(std.mem.indexOf(u8, off, "rocm_root=") == null);
 }
