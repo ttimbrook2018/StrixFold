@@ -31,10 +31,10 @@ const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
 const coll = @import("coll.zig");
 const sampling = @import("sampling.zig");
+const wo_prefetch = @import("wo_prefetch.zig");
 const loop_resident = @import("loop_resident.zig");
 const loop_lora = @import("loop_lora.zig");
 const loop_ops = @import("loop_ops.zig");
-const wo_prefetch = @import("wo_prefetch.zig");
 const round_graph = @import("round_graph.zig");
 
 const Engine = prompt.Engine;
