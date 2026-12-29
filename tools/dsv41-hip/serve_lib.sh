@@ -13,6 +13,7 @@ serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
   ROCM_PATH=  # cleared before sourcing so an omitted key never inherits ambient ROCM_PATH
+  LOOP_DEPTH= LOOP_ADAPTER= LOOP_ZERO= LOOP_CD_OMEGA= LOOP_MODE= LORA_FP32= LORA_DECODE_BF16=
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
