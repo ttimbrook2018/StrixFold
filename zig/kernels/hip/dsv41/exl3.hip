@@ -1238,13 +1238,15 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
 
 }  // namespace
 
-// exl3.gemm {k2, cb 2, bm 128 | 256}: grid (N / 128) * ceil(M / bm), block 256, no dynamic LDS
-#define TF_DS_EXL3_GEMM(K2_, BM_, BK_)                                                                                  \
+// exl3.gemm / exl3.shared_gemm {k2, cb 2, bm 128 | 256}: grid (N / 128) * ceil(M / bm), block 256, no dynamic LDS
+#define TF_DS_EXL3_GEMM_SOLO(K2_, BM_, BK_)                                                                             \
     extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_gemm_k##K2_##_m##BM_(                                  \
         const _Float16* xh, const uint32_t* words, int64_t stride_k, int64_t stride_nb, const __half* svh, void* out,  \
         int64_t o_stride, int32_t m, int32_t k, int32_t n, int32_t out_f32) {                                          \
         gemm_body<K2_, BM_, BK_>(xh, words, stride_k, stride_nb, svh, out, out_f32, o_stride, m, k, n, (int)blockIdx.x);\
-    }                                                                                                                   \
+    }
+#define TF_DS_EXL3_GEMM(K2_, BM_, BK_)                                                                                  \
+    TF_DS_EXL3_GEMM_SOLO(K2_, BM_, BK_)                                                                                 \
     extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_gemm_batch_k##K2_##_m##BM_(tf_ds_exl3_pgemm_args args) { \
         const int gbid = (int)blockIdx.x;                                                                               \
         int li = 0;                                                                                                     \
@@ -1256,6 +1258,10 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
                                  reinterpret_cast<void*>(L.out), L.out_f32, L.o_stride, args.m, L.k, L.n,               \
                                  gbid - L.first_wg);                                                                    \
     }
+TF_DS_EXL3_GEMM_SOLO(4, 128, 2)
+TF_DS_EXL3_GEMM_SOLO(4, 256, 2)
+TF_DS_EXL3_GEMM_SOLO(6, 128, 2)
+TF_DS_EXL3_GEMM_SOLO(6, 256, 2)
 TF_DS_EXL3_GEMM(8, 128, 1)
 TF_DS_EXL3_GEMM(8, 256, 2)
 TF_DS_EXL3_GEMM(10, 128, 1)
@@ -1265,6 +1271,7 @@ TF_DS_EXL3_GEMM(12, 256, 2)
 TF_DS_EXL3_GEMM(16, 128, 1)
 TF_DS_EXL3_GEMM(16, 256, 2)
 #undef TF_DS_EXL3_GEMM
+#undef TF_DS_EXL3_GEMM_SOLO
 
 // ==== routed experts (exl3_experts.zig): experts.cu's plain kernels =================================================
 

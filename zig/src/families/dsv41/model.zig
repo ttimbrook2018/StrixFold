@@ -8,6 +8,10 @@
 const std = @import("std");
 const gpu = @import("gpu");
 const Config = @import("config.zig").Config;
+const loop_adapter = @import("loop_adapter.zig");
+const loop_resident = @import("loop_resident.zig");
+const loop_ops = @import("loop_ops.zig");
+const loop_lora = @import("loop_lora.zig");
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
@@ -38,6 +42,7 @@ const hip_load = @import("hip_load.zig");
 const tri_aux = @import("tri_aux.zig");
 const tri_markov = @import("tri_markov.zig");
 const tri_hc = @import("tri_hc.zig");
+const tri_basic = @import("tri_basic.zig");
 const link = @import("link.zig");
 const ring2d = @import("ring2d.zig");
 const rdma = @import("rdma.zig");
@@ -67,9 +72,8 @@ const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
 
-/// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 fill_chunk's read-ahead plan;
-/// 3 pass draft keys; 5 a pass may pause; 6 fill_begin's pictures; 7 fill_resume; 8 verify's head mode; 9 its want.
-pub const frame_protocol = 9;
+/// lanes.zig frame protocol (2..7 pre-loop, 8 head mode, 9 want, 10 loop schedule and fill_begin mode).
+pub const frame_protocol = 10;
 
 /// The prompt chunk buffers' rows: one of `prefill_chunk`, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
 pub fn chunkCapsFor(split_min: usize, prefill_chunk: usize) [2]usize {
@@ -208,6 +212,7 @@ pub const Options = struct {
     open_coll: ?coll.Open = null, // the collectives' transport (HIP: w-link's TCP; null on CUDA: NCCL over the links)
     hip_kit: ?[]const u8 = null, // HIP: the AMD kit (manifest.json); null: kit_dir/hip
     disk: bool = false, // sf-disk on (disk.zig): the handshake's plan says " disk=1", so both ranks must agree
+    loop: ?loop_adapter.Options = null, // LOOP_*: null: parse the environment once (loop_adapter.Options.fromEnv)
     reply_states: bool = false, // prompt states kept inside replies too (TF_DS_REPLY_STATES; the plan's " reply_states=1")
 };
 
@@ -349,6 +354,11 @@ pub const Model = struct {
     clk_rounds: u64 = 0,
     t_forward: u64 = 0,
     t_absorb: u64 = 0,
+    // the loop configuration (loop_adapter.zig): depth 1 is stock and adds nothing to the plan
+    loop: loop_adapter.Options = .{},
+    loop_host: ?loop_adapter.HostAdapter = null,
+    loop_resident: ?loop_resident.Loop = null,
+    loop_k: ?loop_ops.Kernels = null,
     // sf-disk's identity (disk.zig): the handshake's plan text and the inputs beyond the bundle
     plan_text: []const u8 = "",
     kit_dir: []const u8 = "",
@@ -360,6 +370,10 @@ pub const Model = struct {
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
     /// and sets up every buffer. Needs `ctx` current on this thread.
+    fn validateDenseFuseLoop(mode: exl3_linear.FuseMode, loop_mode: loop_adapter.Mode) !void {
+        if (mode == .check and loop_mode != .stock) return error.DenseFuseLoopUnsupported;
+    }
+
     pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, o: Options) !*Model {
         if (o.world != 2 and o.world != 4) return error.BadWorld; // TP2, or the four-node 2D split (prompt2d.zig)
         if (o.world == 4 and !gpu.features.world4) return error.BadWorld; // the 2D split is CUDA's
@@ -368,10 +382,20 @@ pub const Model = struct {
         if (o.modalities == .text_image and !gpu.features.vision) return error.VisionUnsupported;
         if (o.image_rows < image_rows_min or o.image_rows > image_rows_max) return error.BadImageTokens;
         const t_all = std.Io.Timestamp.now(io, .awake);
+        // the loop configuration, before any model/adapter allocation: depth 1 stays the stock path
+        const loop_cfg = o.loop orelse try loop_adapter.Options.fromEnv();
+        const env_world = if (std.c.getenv("TF_TP_WORLD")) |v| std.mem.span(v) else null;
+        try loop_adapter.validateTopology(loop_cfg, o.rank, o.world, env_world);
+        const loop_mode = try loop_cfg.mode();
+        if (loop_mode == .r5a) try loop_adapter.checkAdapterFiles(gpa, io, loop_cfg.adapterDir().?);
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = undefined;
         m.gpa = gpa;
+        m.loop = loop_cfg;
+        m.loop_host = null;
+        m.loop_resident = null;
+        m.loop_k = null;
         m.aux_which = tri_aux.Which.triton;
         m.aux = .{};
         m.dk = null;
@@ -393,6 +417,8 @@ pub const Model = struct {
         m.snap_spare = null;
         m.host = std.heap.ArenaAllocator.init(gpa);
         errdefer m.host.deinit();
+        errdefer if (m.loop_resident) |*r| r.deinit(gpa);
+        errdefer if (m.loop_host) |*h| h.close(io);
         const a = m.host.allocator();
         m.io = io;
         m.ctx = ctx;
@@ -492,6 +518,7 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_DENSE_FUSE needs a TP2 HIP build", .{});
             return error.BadSetting;
         }
+        try validateDenseFuseLoop(m.dense_fuse, loop_mode);
         m.round_index = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_ROUND_INDEX_ROWS")) |v| std.mem.span(v) else null);
         if (m.round_index != .off and (gpu.backend != .hip or o.world != 2)) {
             std.log.err("dsv41: TF_DS_ROUND_INDEX_ROWS needs a TP2 HIP build", .{});
@@ -511,6 +538,17 @@ pub const Model = struct {
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
+        // Validate the recurrent core and open/verify the adapter before allocating model buffers.
+        const loop_dims = loop_resident.dimsOf(c);
+        if (loop_mode == .zero) try loop_resident.validateCoreShape(c, loop_resident.default_core);
+        if (loop_mode == .r5a) {
+            m.loop_host = try loop_adapter.HostAdapter.open(gpa, io, loop_cfg.adapterDir().?, loop_dims);
+            try loop_resident.validateCoreShape(c, m.loop_host.?.meta.core);
+            m.loop.resolved_digest = m.loop_host.?.digest;
+        }
+        if (comptime gpu.backend != .hip) {
+            if (loop_mode != .stock) return error.LoopNotImplemented;
+        }
         m.stream = try gpu.Stream.init(d, true);
         errdefer m.stream.deinit();
         // 32 MiB: a split prompt half's Engram rows (n x the projection's K bf16, 6 MiB at 1,024 rows) go up in one
@@ -631,6 +669,7 @@ pub const Model = struct {
             if (m.tile_select != .off) std.log.info("dsv41: TF_DS_INDEX_TILE_SELECT={s}: decode rounds pick {d} to {d} index tiles with aux.topk_i64", .{ if (m.tile_select == .check) "check" else "1", tri_index.tile_select_min, tri_index.topk_fused_max });
             if (m.dense_fuse != .off) try hip_load.densePairs(&m.w, &m.lg);
             m.dk = try hip_load.dense(m.kit);
+            if (loop_mode != .stock) m.loop_k = try hip_load.loop(m.kit);
         }
         errdefer m.unloadKernels();
         logPhase(io, t_kern, "kernel sets and coverage", 0);
@@ -727,6 +766,23 @@ pub const Model = struct {
             for (c.engram_layers.slice()) |l| if (l >= c.layers / 2) return error.SplitEngramPastCut;
         }
         const caps = chunkCapsFor(m.split_min, m.prefill_chunk); // (the handshake's chunk_caps)
+        // the loop's shared views (r5a) go through matmulShared: validate shared_k2 before Chunk.init
+        if (loop_mode == .r5a) {
+            for (m.w.layers) |lay| {
+                if (lay.shared != null) continue;
+                for (lay.experts.shared_k2) |k2| {
+                    if (k2 == 0) continue;
+                    const supported = k2 < m.eng.pf.gemm.len and
+                        (m.eng.pf.shared_gemm[k2][0] != null or m.eng.pf.gemm[k2][0] != null or m.eng.pf.unpack[k2][2] != null);
+                    if (!supported) {
+                        std.log.err("loop: layer {d} shared_k2={d} unsupported by loaded HIP kit", .{ lay.idx, k2 });
+                        return error.UnsupportedLoopSharedK2;
+                    }
+                }
+            }
+        }
+        prompt.loop_r5a = loop_mode == .r5a;
+        errdefer prompt.loop_r5a = false;
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
         // the second half shares step-local scratch with the first (halves run sequentially on one stream)
@@ -740,6 +796,20 @@ pub const Model = struct {
         for (m.rings) |*r| {
             r.* = try m.arena.take(m.streams * m.eng.ringBytes());
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
+        }
+        if (loop_mode != .stock) {
+            const sh = loop_resident.Shape{
+                .rank = o.rank,
+                .world = o.world,
+                .streams = o.streams,
+                .ring_bytes = m.eng.ringBytes(),
+                .anchor_rows = caps[0],
+                .cd_omega = m.loop.cd_omega,
+                .fused = !m.loop.lora_fp32,
+                .decode_bf16 = m.loop.lora_decode_bf16,
+            };
+            const dev = loop_resident.Device{ .d = d, .stream = m.stream, .arena = &m.arena, .k = m.loop_k orelse return error.LoopNotImplemented, .layers = m.w.layers };
+            m.loop_resident = try loop_resident.upload(gpa, loop_mode, if (m.loop_host) |*h| h else null, loop_dims, dev, sh);
         }
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
         if (o.graphs) {
@@ -861,6 +931,7 @@ pub const Model = struct {
     }
 
     pub fn close(m: *Model) void {
+        prompt.loop_r5a = false;
         m.joinAhead();
         m.stream.synchronize() catch {};
         m.coll.releaseDevices(); // QPs/MRs must stop before any device allocation can be freed.
@@ -894,6 +965,7 @@ pub const Model = struct {
         if (m.epool) |p| p.deinit(m.gpa);
         if (m.tables) |*t| t.close();
         if (gpu.features.world4 and gpu.features.verbs_rdma) if (m.rdma_rings) |*r| r.close(m.gpa);
+        if (m.loop_resident) |*r| r.deinit(m.gpa);
         m.blas.close();
         m.arena.deinit();
         m.rope_buf.free();
@@ -912,6 +984,7 @@ pub const Model = struct {
         if (gpu.backend == .hip) m.kit.deinit();
         m.staging.deinit();
         m.stream.deinit();
+        if (m.loop_host) |*h| h.close(m.io);
         m.host.deinit();
         m.gpa.destroy(m);
     }
@@ -930,7 +1003,7 @@ pub const Model = struct {
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
     fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
-        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "" };
+        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @backingInt(o.modalities), .plan = "" };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
             id.kit_sha256 = m.kit.manifest_sha256;
@@ -944,7 +1017,7 @@ pub const Model = struct {
         // rank caches) and serve.conf's hash, each a 16-hex prefix; the KV caches' formats; strict mode
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
         var ob: [128]u8 = undefined;
-        id.plan = try planText(buf, .{
+        id.plan = try planTextLoop(buf, .{
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
             .graphs = o.graphs,
@@ -969,14 +1042,21 @@ pub const Model = struct {
             .index_rows = m.index_rows,
             .index_min_keys = m.index_min_keys,
             .engram_pipe = m.engram_pipe,
+            .loop = m.loop,
             .reply_states = o.reply_states,
             .hipblaslt = if (gpu.backend == .hip) try @import("hipblaslt.zig").solutionFromEnv() orelse 0 else 0,
             .vision = if (o.modalities == .text_image) visionId(if (std.c.getenv("TF_DS_VISION_ID")) |v| std.mem.span(v) else null) else "",
             .head_argmax = m.head_argmax,
             .draft_head = m.draft_head,
             .round_index = m.round_index,
+            .rocm_root = rocmRootId(),
         });
         return id;
+    }
+
+    fn rocmRootId() []const u8 {
+        const w = launchId("TF_DS_ROCM_ROOT_HASH");
+        return if (std.mem.eql(u8, w, "-")) "" else w;
     }
 
     /// TF_DS_HC_INLINE into tri_hc.inline_mix, before identity puts it in the plan text: the one value the rounds run.
@@ -991,7 +1071,19 @@ pub const Model = struct {
         return tri_hc.coll_fold_hcpre2;
     }
 
+    /// planText plus the depth-2 loop suffix (`loop=...`); nothing appended at depth 1 (stock text unchanged).
+    pub fn planTextLoop(buf: []u8, p: PlanParts) ![]u8 {
+        const base = try planText(buf, p);
+        var lb: [160]u8 = undefined;
+        const lp = try p.loop.planSuffix(&lb);
+        if (lp.len == 0) return base;
+        if (base.len + lp.len > buf.len) return error.NoSpaceLeft;
+        @memcpy(buf[base.len..][0..lp.len], lp);
+        return buf[0 .. base.len + lp.len];
+    }
+
     pub const PlanParts = struct {
+        loop: loop_adapter.Options = .{}, // " loop=..." appended by planTextLoop; nothing at depth 1
         drafts: bool,
         engram: bool,
         graphs: bool,
@@ -1021,10 +1113,11 @@ pub const Model = struct {
         head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" after it, only when not the default
         draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: " draft_head_rows=check" last (it gathers twice; 1 changes no gather)
         coll_fold_hcpre2: bool = true, // TF_DS_COLL_FOLD_HCPRE2: " coll_fold_hcpre2=0" only when off
-        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" last, only when on
+        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" after coll_fold_hcpre2, only when on
+        rocm_root: []const u8 = "", // TF_DS_ROCM_ROOT_HASH: " rocm_root=<16 hex>" after round_index_rows, only when set
     };
 
-    pub const plan_text_max = 768; // the longest planText, every optional setting in it
+    pub const plan_text_max = 1024; // the longest combined planText and depth-2 loop suffix, every optional setting in it
 
     /// The handshake's plan text (identity), in `buf`.
     pub fn planText(buf: []u8, p: PlanParts) ![]u8 {
@@ -1055,7 +1148,7 @@ pub const Model = struct {
             p.replay_floor, p.aux,    p.gather, p.engram_rows, p.deploy, p.bundle,  p.conf,       kv_format,
             p.strict,
         });
-        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
@@ -1067,6 +1160,7 @@ pub const Model = struct {
             if (p.draft_head == .check) " draft_head_rows=check" else "",
             if (!p.coll_fold_hcpre2) " coll_fold_hcpre2=0" else "",
             ri,
+            if (p.rocm_root.len > 0) " rocm_root=" else "", p.rocm_root,
         });
         return buf[0 .. a.len + b.len];
     }
@@ -1187,11 +1281,11 @@ pub const Model = struct {
         return m.eh != null and m.eh.?.ahead_start == start and m.eh.?.ahead_n == n;
     }
 
-    /// A kept prompt state's own bytes (the prompt cache's snapshots; the compressed plane stays in the stream's
-    /// extent): one slot's window ring of every layer and positional stores of every ratio-2 layer.
+    /// A kept prompt state's own bytes (ring buffers, loop slot rings, and raw KV/score rows).
     pub fn snapBytes(m: *const Model) usize {
         const pb = prompt.raw_rows * m.eng.c.head_dim * 4;
         var n: usize = m.rings.len * m.eng.ringBytes();
+        if (m.loop_resident) |r| n += r.plan.slot_rings;
         for (m.caches.raw_kv[0..m.eng.c.layers], m.caches.raw_score[0..m.eng.c.layers]) |k, sc| {
             if (k != 0) n += pb;
             if (sc != 0) n += pb;
@@ -1222,6 +1316,10 @@ pub const Model = struct {
             try m.copyState(r + slot * rb, at, rb, save);
             at += rb;
         }
+        if (m.loop_resident) |r| for (r.pass_rings) |base| {
+            try m.copyState(base + slot * rb, at, rb, save);
+            at += rb;
+        };
         for (m.caches.raw_kv[0..m.eng.c.layers], m.caches.raw_score[0..m.eng.c.layers]) |k, sc| {
             for ([_]u64{ k, sc }) |live| if (live != 0) {
                 try m.copyState(live + slot * pb, at, pb, save);
@@ -1326,21 +1424,31 @@ pub const Model = struct {
     /// the decoder's first layer). A chunk that reaches the head leaves the logits of its last row in ch.head_g and,
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head. pre_read: rank
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
-    pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
+    pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool, loop_on: bool) !bool {
         if (n == 0 or n > m.prefill_chunk or seq.len != start + n) return error.BadChunk;
         try m.coll.configureProducerPoll(n);
+        const do_loop = m.loop_resident != null and loop_on;
+        // Encoder-only chunks (all rows precede the replay cut) exit at c.layers / 2 before core[0] = 24
+        const core_after_cut = if (m.loop_resident) |lp| lp.core[0] >= m.eng.c.layers / 2 else true;
+        const reaches_loop = do_loop and (replay < start + n or !core_after_cut);
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
                 if (s == 0) return error.ChunkTooLong;
-                if (m.ptimer == null and m.split_zip) return m.fillSplit(seq, start, n, s, replay, pre_read);
+                if (m.ptimer == null and m.split_zip and (!reaches_loop or core_after_cut)) {
+                    return m.fillSplit(seq, start, n, s, replay, pre_read, reaches_loop);
+                }
                 // a profile times the halves one after the other, each with fillChunk's phases (and without the zip
                 // they run so, for comparing its results)
+                if (reaches_loop) {
+                    _ = try m.fillLoopWhole(seq[0 .. start + s], start, s, replay);
+                    return m.fillLoopWhole(seq, start + s, n - s, replay);
+                }
                 _ = try m.fillWhole(seq[0 .. start + s], start, s, replay);
                 return m.fillWhole(seq, start + s, n - s, replay);
             }
         }
-        return m.fillWhole(seq, start, n, replay);
+        return if (reaches_loop) m.fillLoopWhole(seq, start, n, replay) else m.fillWhole(seq, start, n, replay);
     }
 
     /// Where fillSplit cuts a chunk of n rows whose first `enc` rows are before the replay cut: near n / 2, the first
@@ -1492,6 +1600,196 @@ pub const Model = struct {
         return true;
     }
 
+    /// A loop turn's host state: pass 0 stashes the shared selection state and (zero mode) the pending MoE post
+    const LoopAnchor = struct { sh: prompt.Shared = .{}, pending: bool = false };
+
+    /// The hipBLAS entry path for a loop turn: per tile of entry_tile_rows row-streams
+    fn entryBlas(m: *Model, lp: *loop_resident.Loop, ch: *prompt.Chunk, n: usize) !void {
+        const e = &m.eng;
+        const c = e.c;
+        const d = c.hidden;
+        const hc = c.hc;
+        const ew = lp.entry orelse return error.NoLoopEntry;
+        const rs = n * hc;
+        var r0: usize = 0;
+        while (r0 < rs) : (r0 += loop_resident.entry_tile_rows) {
+            const tr = @min(loop_resident.entry_tile_rows, rs - r0);
+            const a_ptr = lp.anchor_h + r0 * d * 2;
+            const s_ptr = ch.h + r0 * d * 2;
+            const o_ptr = ch.h_alt + r0 * d * 2;
+            try loop_ops.entryPrep(&lp.k, e.s, a_ptr, s_ptr, lp.e_x, lp.e_stat, tr, d);
+            try e.blas.xTimesW(lp.e_x, ew.a, lp.e_mid, tr, 2 * d, loop_ops.entry_rank);
+            try e.blas.xTimesW(lp.e_mid, ew.b, lp.e_x, tr, loop_ops.entry_rank, d);
+            try loop_ops.entryApply(&lp.k, e.s, a_ptr, s_ptr, lp.e_stat, lp.e_x, ew.gs, ew.gm, o_ptr, tr, hc, d);
+        }
+    }
+
+    /// The loop turn. Zero mode stashes/restores the anchor's pending MoE gather so pass 1 replays stock's fused path.
+    fn loopTurn(m: *Model, lp: *loop_resident.Loop, ch: *prompt.Chunk, sh: *prompt.Shared, anchor: *LoopAnchor, pass_idx: u1) !void {
+        const e = &m.eng;
+        const c = e.c;
+        const n = ch.n;
+        if (n > lp.anchor_rows) return error.LoopAnchorRows;
+        const hb = n * c.hc * c.hidden * 2;
+        const pb = n * c.hc * 4;
+        const gb = e.world * n * c.hidden * 4;
+        const cb = n * c.hc * c.hc * 4;
+        if (lp.mode == .zero and pass_idx == 0) {
+            try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
+            try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_pre, ch.pre, pb);
+            anchor.sh = sh.*;
+            anchor.pending = ch.pending;
+            if (ch.pending) {
+                try gpu.copyD2DAsync(e.d, e.s.handle, lp.pending_gm, ch.gm, gb);
+                try gpu.copyD2DAsync(e.d, e.s.handle, lp.pending_post, ch.post, pb);
+                try gpu.copyD2DAsync(e.d, e.s.handle, lp.pending_comb, ch.comb, cb);
+            }
+            return;
+        }
+        if (ch.pending) {
+            try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
+            ch.pending = false;
+        }
+        if (pass_idx == 0) {
+            try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
+            try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_pre, ch.pre, pb);
+            anchor.sh = sh.*;
+            return;
+        }
+        sh.* = anchor.sh;
+        try gpu.copyD2DAsync(e.d, e.s.handle, ch.pre, lp.anchor_pre, pb);
+        if (lp.mode == .zero) {
+            try gpu.copyD2DAsync(e.d, e.s.handle, ch.h, lp.anchor_h, hb);
+            ch.pending = anchor.pending;
+            if (anchor.pending) {
+                try gpu.copyD2DAsync(e.d, e.s.handle, ch.gm, lp.pending_gm, gb);
+                try gpu.copyD2DAsync(e.d, e.s.handle, ch.post, lp.pending_post, pb);
+                try gpu.copyD2DAsync(e.d, e.s.handle, ch.comb, lp.pending_comb, cb);
+            }
+            return;
+        }
+        _ = lp.entry orelse return error.NoLoopEntry;
+        try entryBlas(m, lp, ch, n);
+        // Entry has consumed the prelude anchor.
+        if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
+        std.mem.swap(u64, &ch.h, &ch.h_alt);
+    }
+
+    /// A depth-2 prompt chunk: prelude, core pass 0, loop turn, core pass 1, and coda.
+    fn fillLoopWhole(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
+        const e = &m.eng;
+        const c = e.c;
+        const ch = &m.ch;
+        const lp = &m.loop_resident.?;
+        const lx = loop_resident.CtxOf(lp);
+        const image_id: i64 = if (c.image_token) |t| t else 0;
+        for (0..n) |j| m.ids64[j] = if (seq[start + j] < 0) image_id else seq[start + j];
+        var shared: prompt.Shared = .{};
+        const pt = m.ptimer;
+        if (pt) |t| try t.mark(m.stream, .start);
+        try prompt.begin(e, ch, m.ids64[0..n], start, m.host_pos);
+        if (ch.spans.len > 0) try prompt.embedSpans(e, ch);
+        if (pt) |t| try t.mark(m.stream, .embed);
+        const taps = m.dr != null;
+        var floor: usize = 0;
+        var kv_done: ?usize = null;
+        var ahead: ?std.Thread = m.ahead;
+        m.ahead = null;
+        m.ahead_planned = false;
+        defer if (ahead) |th| th.join();
+        if (m.eh) |*eh| {
+            if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
+                ahead.?.join();
+                ahead = null;
+            }
+            if (ahead == null) {
+                eh.ahead_start = start;
+                eh.ahead_n = n;
+                eh.ahead_ready = .{ false, false };
+                eh.ahead_err = null;
+                ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
+            }
+        }
+        var anchor: LoopAnchor = .{};
+        const cd_on = lp.cdActive();
+        var it = lp.visits(0, c.layers);
+        while (it.next()) |v| {
+            const li: usize = v.layer;
+            if (v.turn) try loopTurn(m, lp, ch, &shared, &anchor, v.pass);
+            if (cd_on and v.pass == 0 and li == lp.coda[0]) {
+                // LoopCD-Hidden: contrast pass 1's post-core streams against the saved pass-0 reference before coda.
+                if (ch.pending) {
+                    try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
+                    ch.pending = false;
+                }
+                try loop_ops.loopCd(&lp.k, e.s, ch.h, lp.anchor_h, ch.h, lp.cd_omega, ch.n * c.hc, c.hidden);
+            }
+            if (li == c.layers / 2) {
+                if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
+                    if (pt) |t| {
+                        try m.stream.synchronize();
+                        try t.finish();
+                    }
+                    return false;
+                }
+                floor = replay;
+                kv_done = li;
+            }
+            if (e.w.layers[li].engram_wkv != null) {
+                const eh = if (m.eh) |*x| x else return error.NoEngramTables;
+                if (ahead) |th| {
+                    th.join();
+                    ahead = null;
+                }
+                if (eh.ahead_err) |err| return err;
+                try prompt.engramApply(e, ch, eh, li, seq);
+                const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
+                const ne = @min(2, c.engram_layers.slice().len);
+                if (j + 1 < ne) {
+                    if (!eh.ahead_ready[j + 1])
+                        ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
+                } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
+                    const nn = @min(chunk_rows, m.fill_seq.len - start - n);
+                    eh.ahead_start = start + n;
+                    eh.ahead_n = nn;
+                    eh.ahead_ready = .{ false, false };
+                    eh.ahead_err = null;
+                    m.ahead_planned = true;
+                    m.ahead = std.Thread.spawn(.{}, prompt.engramReadAheadAll, .{ eh, c, m.fill_seq[0 .. start + n + nn], start + n, nn }) catch null;
+                }
+                if (pt) |t| try t.mark(m.stream, .engram);
+            }
+            try prompt.attnMixes(e, ch, li);
+            if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+            if (pt) |t| try t.mark(m.stream, .mix_attn);
+            const ring = if (v.pass == 0) m.ring_view[li] else (lp.passRing(li) orelse return error.LoopNoPassRing) + m.fill_slot * e.ringBytes();
+            try prompt.attentionLo(e, ch, &m.view, &shared, li, ring, floor, kv_done != null and kv_done.? == li, v.lora, &lx);
+            if (pt) |t| try t.mark(m.stream, .attn);
+            if (ch.attn_world != 1) try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+            if (pt) |t| try t.mark(m.stream, .gather_a);
+            try prompt.ffnMixesWorld(e, ch, li, ch.attn_world);
+            if (pt) |t| try t.mark(m.stream, .mix_ffn);
+            try prompt.moeLora(e, ch, li, v.lora, &lx);
+            if (pt) |t| try t.mark(m.stream, .moe);
+            try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+            if (pt) |t| try t.mark(m.stream, .gather_m);
+            prompt.endLayer(ch);
+        }
+        try m.dumpWindow(ch, seq);
+        try prompt.head(e, ch);
+        if (pt) |t| try t.mark(m.stream, .head);
+        if (m.dr) |*dr| {
+            const dw = c.hidden;
+            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
+            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
+        }
+        if (pt) |t| {
+            try m.stream.synchronize();
+            try t.finish();
+        }
+        return true;
+    }
+
     /// fillSplit, once both halves' Engram rows of layer li are uploaded: the next Engram layer's rows, or the next
     /// chunk's, may be read now (on a thread).
     fn engramAheadNext(m: *Model, li: usize, seq: []const i32, start: usize, n: usize, ahead: *?std.Thread) !void {
@@ -1519,7 +1817,7 @@ pub const Model = struct {
     /// (coll.Coll.gatherBegin / gatherEnd), so each gather moves while the GPU runs the other half's next step; the
     /// steps of a layer run A then B, which keeps the caches' and rings' order. At the replay cut the first half stops
     /// and the second runs on alone as fillWhole does. The rows are fillWhole's (as two chunks of s and n - s rows).
-    fn fillSplit(m: *Model, seq: []const i32, start: usize, n: usize, s: usize, replay: usize, pre_read: bool) !bool {
+    fn fillSplit(m: *Model, seq: []const i32, start: usize, n: usize, s: usize, replay: usize, pre_read: bool, loop_on: bool) !bool {
         const e = &m.eng;
         const c = e.c;
         const hs = [2]*prompt.Chunk{ &m.ch, &m.ch2.? };
@@ -1858,15 +2156,43 @@ pub const Model = struct {
         if (a_past) return error.SplitPastReplay;
         const ch = hs[1];
         if (!try prompt.replayCut(e, ch, &m.view, &sh[1], cut, replay, m.host_pos[s..n])) return false;
-        for (cut..c.layers) |li| {
-            try prompt.attnMixes(e, ch, li);
-            if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
-            try prompt.attention(e, ch, &m.view, &sh[1], li, m.ring_view[li], replay, li == cut);
-            try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
-            try prompt.ffnMixes(e, ch, li);
-            try prompt.moe(e, ch, li);
-            try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
-            prompt.endLayer(ch);
+        if (loop_on) {
+            const lp = &m.loop_resident.?;
+            const lx = loop_resident.CtxOf(lp);
+            var anchor: LoopAnchor = .{};
+            const cd_on = lp.cdActive();
+            var it = lp.visits(cut, c.layers);
+            while (it.next()) |v| {
+                const li: usize = v.layer;
+                if (v.turn) try m.loopTurn(lp, ch, &sh[1], &anchor, v.pass);
+                if (cd_on and v.pass == 0 and li == lp.coda[0]) {
+                    if (ch.pending) {
+                        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
+                        ch.pending = false;
+                    }
+                    try loop_ops.loopCd(&lp.k, e.s, ch.h, lp.anchor_h, ch.h, lp.cd_omega, ch.n * c.hc, c.hidden);
+                }
+                try prompt.attnMixes(e, ch, li);
+                if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+                const ring = if (v.pass == 0) m.ring_view[li] else (lp.passRing(li) orelse return error.LoopNoPassRing) + m.fill_slot * e.ringBytes();
+                try prompt.attentionLo(e, ch, &m.view, &sh[1], li, ring, replay, li == cut, v.lora, &lx);
+                if (ch.attn_world != 1) try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+                try prompt.ffnMixesWorld(e, ch, li, ch.attn_world);
+                try prompt.moeLora(e, ch, li, v.lora, &lx);
+                try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+                prompt.endLayer(ch);
+            }
+        } else {
+            for (cut..c.layers) |li| {
+                try prompt.attnMixes(e, ch, li);
+                if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
+                try prompt.attention(e, ch, &m.view, &sh[1], li, m.ring_view[li], replay, li == cut);
+                try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+                try prompt.ffnMixes(e, ch, li);
+                try prompt.moe(e, ch, li);
+                try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+                prompt.endLayer(ch);
+            }
         }
         try m.dumpWindow(ch, seq);
         try prompt.head(e, ch);
@@ -1930,11 +2256,8 @@ pub const Model = struct {
         return m.ch.head_g;
     }
 
-    /// One round over every stream's window (rows.windows, each with its stream's slot and extent), then each window
-    /// whose stream drafts has its rows' taps absorbed into its slot's drafter rings at its positions (the served
-    /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
-    /// overwrites them). absorb[i]: window i's stream drafts. `read`: the overlapped readback; `head`: round.HeadMode.
-    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode) !void {
+    /// One round over every stream's window (rows.windows, each with its stream's slot and extent)
+    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode, loop_on: bool) !void {
         const e = &m.eng;
         const R = rows.ids.len;
         m.read_ready = .none;
@@ -1949,7 +2272,8 @@ pub const Model = struct {
         m.rd.amax = m.amax;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        const lp = if (loop_on) (if (m.loop_resident) |*r| r else null) else null;
+        try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, lp, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         // check mode: argmaxRows over the full logits (the check's reference), after the round's own head work
         if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax_ref);
         if (m.prof) {
@@ -2012,7 +2336,7 @@ pub const Model = struct {
         try m.coll.check();
         if (m.rd.head == .check) try m.checkHeadArgmax(R);
         if (m.tile_select == .check) try round.checkTileSelect(e, &m.rd);
-        if (m.dense_fuse == .check) try round.checkDenseFuse(e, &m.rd);
+        if (m.dense_fuse == .check) try round.checkDenseFuse(e, &m.rd, lp);
         if (m.round_index == .check) try round.checkIndexRows(e, &m.rd);
         if (cand) {
             // TF_DS_HEAD_ARGMAX sampled rows: candidates to the host; a rank-0 NaN flag falls back to the full gather
@@ -2322,11 +2646,83 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     try std.testing.expect(!@hasField(Options, "disk") or (Options{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = .{ 0, 0, 0, 0 }, .port = 0 }).disk == false);
 }
 
+test "loop depth 1 keeps the stock plan and sf-disk identity; depth 2 names its mode, adapter and LoopCD" {
+    const di = @import("disk_identity.zig");
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    const stock = "drafts=true engram=true graphs=false pool=8192 streams=1 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+        std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
+        " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=true";
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false };
+    var stock_buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(stock, try Model.planText(&stock_buf, p));
+    // depth 1 is stock even when the depth-2 settings are present: no loop token, no file read, no schedule change
+    var d1_buf: [512]u8 = undefined;
+    p.loop = .{ .depth = 1, .dir = "/exports/r5a-000300", .zero = true, .lora_fp32 = true, .lora_decode_bf16 = true };
+    try std.testing.expectEqualStrings(stock, try Model.planText(&d1_buf, p));
+    var zero_buf: [512]u8 = undefined;
+    p.loop = .{ .depth = 2, .zero = true, .dir = "/exports/ignored-by-zero" };
+    const zero = try Model.planTextLoop(&zero_buf, p);
+    try std.testing.expectEqualStrings(stock ++ " loop=2 loop_mode=zero", zero);
+    var r5a_buf: [512]u8 = undefined;
+    var want_buf: [512]u8 = undefined;
+    p.loop = .{ .depth = 2, .dir = "/exports/r5a-000300", .cd_omega = 0.3, .lora_fp32 = true, .lora_decode_bf16 = true };
+    const r5a = try Model.planTextLoop(&r5a_buf, p);
+    const adapter = std.hash.Wyhash.hash(0, "/exports/r5a-000300");
+    const omega = @as(u32, @bitCast(@as(f32, 0.3)));
+    const want = try std.fmt.bufPrint(&want_buf, "{s} loop=2 loop_mode=r5a loop_adapter={x:0>16} loop_cd={x:0>8} lora_fp32=1 lora_decode_bf16=1", .{ stock, adapter, omega });
+    try std.testing.expectEqualStrings(want, r5a);
+    p.loop = .{ .depth = 2 };
+    try std.testing.expectError(error.LoopNeedsAdapter, Model.planTextLoop(&r5a_buf, p));
+    p.loop = .{ .depth = 1, .dir = "/exports/r5a-000300", .zero = true };
+    // sf-disk's namespace and chain seed: depth 1 is byte-identical to stock
+    const a = std.testing.allocator;
+    var parts: di.Parts = .{ .rank = 1, .world = 2, .deploy = "70cfb8c", .bundle = "c178a012", .kit_sha256 = "k", .hip_runtime = 1, .arch = "gfx1151", .plan = stock, .engram = "none", .token_map = "none", .ds_kit = "d", .window = 128, .snap_bytes = 1, .planes = "" };
+    const id_stock = try di.identityText(a, parts);
+    defer a.free(id_stock);
+    const seed_stock = try di.seedText(a, parts);
+    defer a.free(seed_stock);
+    parts.plan = try Model.planText(&d1_buf, p);
+    const id_d1 = try di.identityText(a, parts);
+    defer a.free(id_d1);
+    const seed_d1 = try di.seedText(a, parts);
+    defer a.free(seed_d1);
+    try std.testing.expectEqualStrings(id_stock, id_d1);
+    try std.testing.expectEqualStrings(seed_stock, seed_d1);
+    parts.plan = zero;
+    const id_zero = try di.identityText(a, parts);
+    defer a.free(id_zero);
+    const seed_zero = try di.seedText(a, parts);
+    defer a.free(seed_zero);
+    try std.testing.expect(!std.mem.eql(u8, id_stock, id_zero));
+    try std.testing.expect(!std.mem.eql(u8, seed_stock, seed_zero));
+    try std.testing.expect(std.mem.indexOf(u8, id_zero, "\nplan.loop=2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, id_zero, "\nplan.loop_mode=zero\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seed_zero, "\nplan.loop=2\n") != null);
+    parts.plan = r5a;
+    const id_r5a = try di.identityText(a, parts);
+    defer a.free(id_r5a);
+    const seed_r5a = try di.seedText(a, parts);
+    defer a.free(seed_r5a);
+    try std.testing.expect(!std.mem.eql(u8, id_zero, id_r5a));
+    try std.testing.expect(!std.mem.eql(u8, seed_zero, seed_r5a));
+    try std.testing.expect(std.mem.indexOf(u8, id_r5a, "\nplan.loop_adapter=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, id_r5a, "\nplan.loop_cd=") != null);
+}
+
+test "TF_DS_DENSE_FUSE=check is refused on loop models" {
+    try std.testing.expectError(error.DenseFuseLoopUnsupported, Model.validateDenseFuseLoop(.check, .r5a));
+    try std.testing.expectError(error.DenseFuseLoopUnsupported, Model.validateDenseFuseLoop(.check, .zero));
+    try Model.validateDenseFuseLoop(.check, .stock);
+    try Model.validateDenseFuseLoop(.on, .r5a);
+    try Model.validateDenseFuseLoop(.off, .r5a);
+}
+
 test "the longest plan text, every optional setting in it, fits Model.open's buffer" {
     var gb: [128]u8 = undefined;
     const id16 = "0123456789abcdef";
     var buf: [Model.plan_text_max]u8 = undefined;
-    const text = try Model.planText(&buf, .{
+    const text = try Model.planTextLoop(&buf, .{
         .drafts = false,
         .engram = false,
         .graphs = false,
@@ -2357,8 +2753,14 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .draft_head = .check,
         .coll_fold_hcpre2 = false,
         .round_index = .check,
+        .rocm_root = "0123456789abcdef",
+        .loop = .{ .depth = 2, .dir = "/exports/r5a-000300", .cd_omega = 0.3, .lora_fp32 = true, .lora_decode_bf16 = true },
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "hipblaslt=2147483647") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "vision=0123456789abcdef-0123456789abcdef") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check rocm_root=0123456789abcdef loop=2 loop_mode=r5a loop_adapter=") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, " lora_fp32=1 lora_decode_bf16=1"));
+    try std.testing.expect(text.len <= Model.plan_text_max);
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {
@@ -2489,4 +2891,17 @@ test "the plan text names TF_DS_HIPBLASLT's solution and the vision files' hashe
     p.hipblaslt = 0;
     p.vision = Model.visionId(null);
     try std.testing.expect(std.mem.endsWith(u8, try Model.planText(&buf, p), " vision=-"));
+}
+
+test "TF_DS_ROCM_ROOT_HASH enters planText only when set, keeping default stock identity unchanged" {
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false, .rocm_root = "0123456789abcdef" };
+    var a: [Model.plan_text_max]u8 = undefined;
+    var b: [Model.plan_text_max]u8 = undefined;
+    const on = try Model.planText(&a, p);
+    try std.testing.expect(std.mem.endsWith(u8, on, " rocm_root=0123456789abcdef"));
+    p.rocm_root = "";
+    const off = try Model.planText(&b, p);
+    try std.testing.expect(std.mem.indexOf(u8, off, "rocm_root=") == null);
 }

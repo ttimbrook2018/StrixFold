@@ -12,12 +12,26 @@ die() { echo "$(basename "$0"): $*" >&2; exit 1; }
 serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
+  ROCM_PATH=  # cleared before sourcing so an omitted key never inherits ambient ROCM_PATH
+  LOOP_DEPTH= LOOP_ADAPTER= LOOP_ZERO= LOOP_CD_OMEGA= LOOP_MODE= LORA_FP32= LORA_DECODE_BF16=
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
   local v
   # in this order: a path may name one expanded before it ($BUNDLE)
   for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT; do eval "$v=\"${!v}\""; done
+  ROCM_PATH_HASH=
+  if [ -n "$ROCM_PATH" ]; then
+    local home_p=$(cd -- "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")
+    ROCM_PATH=${ROCM_PATH//\$HOME/$HOME}
+    ROCM_PATH=${ROCM_PATH//\$\{HOME\}/$HOME}
+    case "$ROCM_PATH" in /*) ;; *) die "ROCM_PATH must be an absolute path (or \$HOME/...): $ROCM_PATH";; esac
+    ROCM_PATH=$(cd -- "$ROCM_PATH" 2>/dev/null && pwd -P) || die "ROCM_PATH does not exist: $ROCM_PATH"
+    [ -d "$ROCM_PATH/lib" ] || die "ROCM_PATH has no lib/: $ROCM_PATH"
+    local rocm_norm=$ROCM_PATH
+    case "$rocm_norm" in "$home_p"|"$home_p"/*) rocm_norm="\$HOME${rocm_norm#"$home_p"}";; esac
+    ROCM_PATH_HASH=$(printf '%s' "$rocm_norm" | sha256sum | cut -c1-16)
+  fi
   PROMPT_DISK_GIB=${PROMPT_DISK_GIB:-0}
   [ -n "${PROMPT_DISK_DIR:-}" ] && eval "PROMPT_DISK_DIR=\"$PROMPT_DISK_DIR\""
   # the image settings serve.conf describes and TEST_FAULT (TF_DS_TEST_FAULT, recovery tests); empty when not set
@@ -181,6 +195,7 @@ serve_load() {
       [ -z "${!k:-}" ] || [[ ${!k} =~ ^[0-9]+$ ]] || die "$k must be a whole number, not ${!k}"
     done
   fi
+  serve_loop_load
 }
 
 # serve_disk_on: true when the configuration turns sf-disk on (PROMPT_DISK_GIB > 0).
@@ -209,6 +224,7 @@ serve_check() {
            "$BIN/tensorfold-native" "$BIN/tf-dsv41-lanes" "$BUNDLE/inputs_manifest.json" "$DEPLOY_DIR/DEPLOY.json"; do
     [ -e "$f" ] || die "rank $RANK: missing $f"
   done
+  serve_loop_check
   local sum
   if [ "$MODALITIES" = text_image ]; then
     local bias=$DS_KIT/vision/gate_bias_vl.safetensors
@@ -263,6 +279,49 @@ PY
   return 0
 }
 
+# serve_loop_load: normalize and validate the R5-A loop settings (called at the end of serve_load).
+serve_loop_load() {
+  # serve_load cleared all seven keys in shell before sourcing SERVE_CONF, so omitted keys default to
+  # empty (nounset-safe and ambient-isolated) without raw-text grep that breaks on export/indentation.
+  if [ -n "$LOOP_ADAPTER" ]; then
+    LOOP_ADAPTER=${LOOP_ADAPTER//\$HOME/$HOME}
+    LOOP_ADAPTER=${LOOP_ADAPTER//\$\{HOME\}/$HOME}
+    case "$LOOP_ADAPTER" in /*) ;; *) die "LOOP_ADAPTER must be an absolute path (or \$HOME/...): $LOOP_ADAPTER";; esac
+  fi
+  case ${LOOP_DEPTH:-1} in 1|2) ;; *) die "LOOP_DEPTH must be 1 (stock) or 2 (the R5-A loop path), not $LOOP_DEPTH";; esac
+  case ${LOOP_ZERO:-0} in 0|1) ;; *) die "LOOP_ZERO must be 0 or 1, not $LOOP_ZERO";; esac
+  if [ -n "$LOOP_CD_OMEGA" ]; then
+    [[ $LOOP_CD_OMEGA =~ ^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$ ]] &&
+      awk -v x="$LOOP_CD_OMEGA" 'BEGIN { exit !(x == x && x <= 3.4028235e38 && x >= -3.4028235e38) }' ||
+      die "LOOP_CD_OMEGA must be a finite number (0: off, the default), not $LOOP_CD_OMEGA"
+  fi
+  if [ -n "$LOOP_MODE" ]; then
+    case ${LOOP_MODE,,} in always|off|think|effort_think|auto|effort) ;; *) die "LOOP_MODE must be always, off, think, effort_think, auto or effort (empty: always), not $LOOP_MODE";; esac
+  fi
+  case ${LORA_FP32:-0} in 0|1) ;; *) die "LORA_FP32 must be 0 or 1 (empty: 0, the fused BF16 path), not $LORA_FP32";; esac
+  case ${LORA_DECODE_BF16:-0} in 0|1) ;; *) die "LORA_DECODE_BF16 must be 0 or 1 (empty: 0, fp32 decode LoRA), not $LORA_DECODE_BF16";; esac
+  if [ "${LOOP_DEPTH:-1}" = 1 ]; then
+    { [ -z "$LOOP_CD_OMEGA" ] || awk -v x="$LOOP_CD_OMEGA" 'BEGIN { exit !(x == 0) }'; } ||
+      die "LoopCD (LOOP_CD_OMEGA) needs LOOP_DEPTH=2"
+    # the per-request policy and the loop LoRA compute are refused at depth 1: they would silently do nothing
+    [ -z "$LOOP_MODE" ] || die "LOOP_MODE needs LOOP_DEPTH=2 (depth 1 is stock)"
+    { [ -z "$LORA_FP32" ] || [ "$LORA_FP32" = 0 ]; } || die "LORA_FP32=1 needs LOOP_DEPTH=2 (depth 1 is stock)"
+    { [ -z "$LORA_DECODE_BF16" ] || [ "$LORA_DECODE_BF16" = 0 ]; } || die "LORA_DECODE_BF16=1 needs LOOP_DEPTH=2 (depth 1 is stock)"
+  fi
+}
+
+# serve_loop_check: depth 2's adapter export is complete (loop_adapter.zig checks the same files again before any
+# allocation); depth 1 and LOOP_ZERO=1 read no adapter.
+serve_loop_check() {
+  if [ "${LOOP_DEPTH:-1}" = 2 ] && [ "${LOOP_ZERO:-0}" = 0 ]; then
+    [ -n "$LOOP_ADAPTER" ] || die "rank $RANK: LOOP_DEPTH=2 needs LOOP_ADAPTER (or LOOP_ZERO=1 for the zero-entry schedule)"
+    local f
+    for f in loop.json entry.safetensors core/adapter.safetensors coda/adapter.safetensors; do
+      [ -f "$LOOP_ADAPTER/$f" ] || die "rank $RANK: LOOP_ADAPTER $LOOP_ADAPTER lacks $f"
+    done
+  fi
+}
+
 # serve_rdma_check (TRANSPORT=rdma): this rank's device, port, GID, memlock and uverbs (rdma_check.py). The slab the
 # proxy registers is 2 x 8 slots x COLL_SLOT_KIB (the engine's TF_COLL_SLOTS default); memlock must hold at least
 # that, and 256 MiB.
@@ -298,7 +357,22 @@ serve_env() {
     TF_DS_MODALITIES="$MODALITIES" TF_DS_GRAPHS="$GRAPHS" TF_DS_ARENA_GIB="$ARENA_GIB"
     TF_COLL_STRIPE_MIB="$COLL_STRIPE_MIB" TF_COLL_RTO_MIN_US="$COLL_RTO_MIN_US" TF_COLL_PROGRESS_MS="$COLL_PROGRESS_MS"
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
+  # ROCM_PATH selects an alternate ROCm runtime root on both ranks; hash enters the rank handshake
+  if [ -n "${ROCM_PATH:-}" ]; then
+    SERVE_ENV+=(LD_LIBRARY_PATH="$ROCM_PATH/lib" TF_DS_ROCM_ROOT_HASH="$ROCM_PATH_HASH")
+  fi
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
+  # the loop adapter settings, both ranks alike (the handshake's plan compares them): nothing when unset, depth 1 stock
+  [ -n "$LOOP_DEPTH" ] && SERVE_ENV+=(TF_DS_LOOP_DEPTH="$LOOP_DEPTH")
+  [ -n "$LOOP_ADAPTER" ] && SERVE_ENV+=(TF_DS_LOOP_ADAPTER="$LOOP_ADAPTER")
+  [ -n "$LOOP_ZERO" ] && SERVE_ENV+=(TF_DS_LOOP_ZERO="$LOOP_ZERO")
+  [ -n "$LOOP_CD_OMEGA" ] && SERVE_ENV+=(TF_DS_LOOP_CD_OMEGA="$LOOP_CD_OMEGA")
+  # the per-request loop policy (rank 0 chat.zig only, propagated per frame): always (unset), off, think, ...
+  [ "$RANK" = 0 ] && [ -n "$LOOP_MODE" ] && SERVE_ENV+=(TF_DS_LOOP_MODE="${LOOP_MODE,,}")
+  # the loop LoRA compute: 1 keeps the fp32 kernels (the reference arithmetic); empty/0: the fused BF16 path
+  [ -n "$LORA_FP32" ] && SERVE_ENV+=(TF_DS_LORA_FP32="$LORA_FP32")
+  # decode LoRA compute: 1 selects bf16_t decode LoRA kernels on both ranks; empty/0: fp32 decode LoRA
+  [ -n "$LORA_DECODE_BF16" ] && SERVE_ENV+=(TF_DS_LORA_DECODE_BF16="$LORA_DECODE_BF16")
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
   if [ -n "${COLL_BULK:-}" ]; then

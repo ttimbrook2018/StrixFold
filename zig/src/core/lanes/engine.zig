@@ -228,8 +228,11 @@ pub const Engine = struct {
         std.mem.sort(usize, order, Ctx{ .live = live }, Ctx.less);
         var chosen: std.ArrayList(usize) = .empty;
         var rows: u64 = 0;
+        var group: u8 = 0;
         for (order) |i| {
             const s = live[i];
+            // A shared round runs one loop schedule per stream: one loop group per round; mixed batches get two rounds.
+            if (chosen.items.len == 0) group = s.loopGroup() else if (s.loopGroup() != group) continue;
             const need: u64 = if (s.drafts) @min(@min(e.cfg.base_width, e.cfg.batch_rows), 1 + s.force.items.len) else 1;
             if (chosen.items.len == e.cfg.batch_streams or (chosen.items.len > 0 and rows + need > e.cfg.batch_rows)) break;
             try chosen.append(a, i);

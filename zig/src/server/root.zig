@@ -61,4 +61,6 @@ test {
     _ = @import("dsv41_schema_prompt_test.zig");
     _ = @import("dsv41_schema_routes_test.zig");
     _ = @import("dsv41_kept_thinking_test.zig");
+    _ = @import("leave.zig");
+    _ = @import("serve.zig");
 }

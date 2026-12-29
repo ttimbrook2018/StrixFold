@@ -715,6 +715,7 @@ pub const Snap = struct {
     end: usize = 0, // the extent end of the stream that kept it (placement holds [base, end) back while room allows)
     reply: bool = false, // kept inside a reply (snapSave past the prompt)
     path: u64 = 0, // its key ids [0, at) hashed (pathKey): keptOver tells this prompt's own longer states from others'
+    has_pass1: bool = false, // its pass-1 core rings are valid for a T=2 resume (a looped request saved it); a stock request refuses it for stock exactness
 };
 
 /// Kept states this long or longer say so in the log when they go stale (their prompts then run again from 0).
@@ -753,6 +754,8 @@ const Refusal = enum {
     off_chunk, // it is not at a chunk end (inside a reply: at a multiple of model.reply_rows)
     near_end, // the prompt ends within the window past it: its replay starts before the state
     images, // the prompt has images but no cache key: it runs whole and keeps nothing
+    stock_state, // it was kept by a stock (T=1) request: no pass-1 rings for a looped (T=2) resume
+    loop_state, // it was kept by a looped (T=2) request: its coda and drafter rings are not stock's
 
     fn says(r: Refusal) []const u8 {
         return switch (r) {
@@ -762,9 +765,23 @@ const Refusal = enum {
             .off_chunk => "it is not at a chunk end",
             .near_end => "the prompt ends within the window past it",
             .images => "the prompt has images but no cache key",
+            .stock_state => "it was kept by a non-looped request",
+            .loop_state => "it was kept by a looped request",
         };
     }
 };
+
+/// A kept state's mode: a loop-capable model resumes only a state saved by the same mode.
+fn keptModeRefusal(loop_capable: bool, want_pass1: bool, sn: *const Snap) ?Refusal {
+    if (!loop_capable or sn.has_pass1 == want_pass1) return null;
+    return if (want_pass1) .stock_state else .loop_state;
+}
+
+/// Whether a cut-in must wait for the paused pass because its kept state cannot be resumed.
+fn cutInAbort(refusing: ?Refusal, held: bool) bool {
+    const r = refusing orelse return false;
+    return held and r != .stock_state and r != .loop_state;
+}
 
 /// The rows between kept states: a prompt pass's stand at its chunk ends, a reply's closer.
 fn stepOf(reply: bool) usize {
@@ -1076,12 +1093,16 @@ pub const Lanes = struct {
         if (s.reuse.saved) |p| {
             const sn: *Snap = @ptrCast(@alignCast(p));
             // (a prompt with images and no cache key from the host: it runs whole and keeps nothing)
-            const refusing: ?Refusal = if (!keyed) .images else self.refusal(sn, len);
+            const loop_capable = self.m.loop_resident != null;
+            const want_pass1 = s.wantsLoop() and loop_capable;
+            const mode_refusal: ?Refusal = if (!keyed) .images else keptModeRefusal(loop_capable, want_pass1, sn);
+            const refusing: ?Refusal = if (mode_refusal) |r| r else self.refusal(sn, len);
             // a cut-in reads what the host counted, or waits for the paused pass (sf-disk's): no frame sent yet
-            if (refusing != null and self.held != null) return error.KeptStateLost;
+            if (cutInAbort(refusing, self.held != null)) return error.KeptStateLost;
             if (refusing) |r| {
                 noteRefusal(sn, len, r, if (self.disk != null) "it runs from 0 or from a state on disk" else "it runs from 0");
-                s.reuse_failed = true;
+                // a mode-mismatched state is not this request's: keep it in the store for its mode, not a failure
+                s.reuse_failed = r != .stock_state and r != .loop_state;
                 why = r.says();
             } else kept = sn;
         }
@@ -1089,7 +1110,7 @@ pub const Lanes = struct {
         const cut = self.held != null; // (sf-disk's pass stays the paused prompt's: a cut-in reads and keeps in memory)
         var disk_k: u32 = 0;
         if (self.passDisk()) |d| if (!d.off and keyed) {
-            d.beginPass(std.mem.sliceAsBytes(key), s.cache_spans);
+            d.beginPass(std.mem.sliceAsBytes(key), s.cache_spans, s.wantsLoop() and self.m.loop_resident != null);
             const k_min: u32 = if (kept) |sn| @intCast(sn.at / model.chunk_rows) else 0;
             disk_k = diskLongest(d, len, m.cfg.window, k_min);
             if (disk_k > 0) kept = null; // (left kept in memory: not failed)
@@ -1125,8 +1146,7 @@ pub const Lanes = struct {
             const detail: []const u8 = (if (kept) |sn| (if (moved)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d}, moved from {d}; {d} other stream(s) live", .{ size, sn.id, sn.at, sn.base, nt })
             else
-                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt }))
-            else if (disk_k > 0)
+                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt })) else if (disk_k > 0)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes disk state at {d}; {d} other stream(s) live", .{ size, disk_k * model.chunk_rows, nt })
             else
                 std.fmt.bufPrint(&rb, ", {d} rows; from 0: {s}; {d} other stream(s) live", .{ size, why, nt })) catch "";
@@ -1158,7 +1178,7 @@ pub const Lanes = struct {
             }
         }
         // the pictures (spans, digests): rank 1 keys its disk states as rank 0 does (its sequence holds -1 there)
-        try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{});
+        try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{}, s.wantsLoop() and self.m.loop_resident != null);
         try m.fillBegin(slot, base);
         const replay = len -| m.cfg.window;
         var start: usize = 0;
@@ -1213,19 +1233,20 @@ pub const Lanes = struct {
         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
         // kept prompt), each at the chunk end at or before it
         const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
-        // sf-disk: a pass that keeps states writes its finished blocks as it goes (diskStream)
-        if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
+        // sf-disk: a pass that keeps states writes its finished blocks as it goes (stock skipped on depth-2 models)
+        if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens and (s.wantsLoop() or self.m.loop_resident == null);
         m.fill_seq = seq.items;
         const own: []Span = if (spans.items.len > 0) try gpa.dupe(Span, spans.items) else &.{};
         self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .keyed = keyed, .cut = cut, .spans = own };
     }
 
     /// A pass's fill_begin to rank 1; from then on a paused pass set aside is away (its next chunk resumes it).
-    fn beginPass(self: *Lanes, slot: usize, base: usize, ids: []const i32, spans: []const image_key.KeySpan) !void {
+    fn beginPass(self: *Lanes, slot: usize, base: usize, ids: []const i32, spans: []const image_key.KeySpan, loop: bool) !void {
         const gpa = self.gpa;
         if (try self.begin(.fill_begin)) {
             try self.wire.int(gpa, u32, @intCast(slot));
             try self.wire.int(gpa, u64, base);
+            try self.wire.int(gpa, u8, @intFromBool(loop));
             try self.wire.ids(gpa, ids);
             try fill_spans.write(&self.wire, gpa, spans);
             try self.flush();
@@ -1268,7 +1289,7 @@ pub const Lanes = struct {
             if (f.start > 0 and s.isCancelled()) return error.Cancelled;
             const cf = try self.chunkBegin();
             const n = cf.n;
-            f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
+            f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read, cf.loop);
             f.start += n;
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
@@ -1327,7 +1348,7 @@ pub const Lanes = struct {
                 if (n > self.m.ch.cap and f.replay -| f.start < n -| ch2.cap) n = @min(n, model.chunk_rows);
             }
         }
-        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
+        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n), .loop = f.s.wantsLoop() };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
             try self.flush();
@@ -1443,10 +1464,13 @@ pub const Lanes = struct {
         }
         // TF_DS_HEAD_ARGMAX: greedy -> half argmaxes, sampled -> half top candidates; rank 1 follows the frame.
         const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
+        // the round's recurrent-depth loop schedule: a shared round holds one loop group (engine.takeTurns)
+        const loop_on = windows[0].stream.wantsLoop();
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
             try self.wire.int(gpa, u8, @intFromEnum(head));
             try self.wire.int(gpa, u32, @intCast(if (head == .candidates) want else 0));
+            try self.wire.int(gpa, u8, @intFromBool(loop_on));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
                 try self.wire.int(gpa, u64, w.base);
@@ -1465,7 +1489,7 @@ pub const Lanes = struct {
             .candidates => if (m.head_argmax == .check) .logits else .candidates,
             else => if (greedy) .argmax else .logits,
         };
-        try m.verify(rows, self.built.absorb[0..windows.len], read, head);
+        try m.verify(rows, self.built.absorb[0..windows.len], read, head, loop_on);
         const t2 = m.now();
         // the round's effective mode (HEAD_ARGMAX=off forces full, =check runs both paths)
         const actual = m.headMode();
@@ -1814,13 +1838,14 @@ pub const Lanes = struct {
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
         // inside the reply only as the round that reached `at` ends: the rings then still hold the window before it
         const reply = at > s.prompt_len;
+        if (reply and self.m.loop_resident != null and s.hasMixedLoopMode()) return error.NotAChunkEnd;
         if (at == 0 or at % stepOf(reply) != 0) return error.NotAChunkEnd;
         if (if (reply) at > s.cache_len or s.cache_len - at >= tail_window_rows else at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)
         const path = pathKeyPast(key[0..@min(at, key.len)], if (reply) s.context.items[s.prompt_len..at] else &.{}, s.cache_spans);
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
-        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .path = path, .reply = reply, .buf = try self.m.snapTake() };
+        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .path = path, .reply = reply, .has_pass1 = s.wantsLoop() or self.m.loop_resident == null, .buf = try self.m.snapTake() };
         errdefer sn.buf.free();
         try self.snaps.append(self.gpa, sn);
         errdefer _ = self.snaps.pop(); // (the errdefers above free it: the list must not keep it)
@@ -1835,8 +1860,8 @@ pub const Lanes = struct {
             self.sendDrop(sn.id) catch {};
             return err;
         };
-        // sf-disk: a prompt state goes to disk too, never failing this keep; a reply's does not (the chain is a pass's)
-        if (!reply) if (self.passDisk()) |d| self.diskSave(d, sn, l.slot, at) catch |err| {
+        // sf-disk: a prompt state goes to disk too, never failing this keep
+        if (!reply) if (self.passDisk()) |d| if (s.wantsLoop() or self.m.loop_resident == null) self.diskSave(d, sn, l.slot, at) catch |err| {
             if (broken(err)) ended(err) else d.line("event=save result=failed reason={s} tokens={d}", .{ @errorName(err), at });
         };
         return sn;
@@ -1999,11 +2024,11 @@ pub const Lanes = struct {
         var rb: [16]u8 = undefined;
         const got = try self.peer.?.recv(&rb);
         if (got.len != 1 or got[0] > 2) return error.BadFrame;
-        const theirs: pd.Load = @enumFromInt(got[0]);
+        const theirs: pd.Load = @fromBackingInt(@intCast(got[0]));
         const out = pd.Outcome.of(mine, theirs);
         if (try self.begin(.disk_outcome)) {
             try self.wire.key(self.gpa, key);
-            try self.wire.int(self.gpa, u8, @intFromEnum(out));
+            try self.wire.int(self.gpa, u8, @backingInt(out));
             try self.flush();
         }
         d.finish(key, out);
@@ -2027,6 +2052,13 @@ pub const Lanes = struct {
         const why = of(ptr).refusal(sn, len) orelse return true;
         noteRefusal(sn, len, why, "the prompt cache looks for an earlier one");
         return false;
+    }
+
+    /// Whether a kept state was saved by a looped request (null: the model has no loop resident, mode-neutral).
+    pub fn snapModeFn(ptr: *anyopaque, saved: *anyopaque) ?bool {
+        if (of(ptr).m.loop_resident == null) return null;
+        const sn: *Snap = @ptrCast(@alignCast(saved));
+        return sn.has_pass1;
     }
 
     /// Whether a kept state still holds its rows: one a stream wrote over leaves the prompt cache.
@@ -2080,20 +2112,31 @@ const ChunkFrame = struct {
     n: usize,
     replay: usize,
     pre_read: bool,
+    loop: bool = false, // the loop schedule (depth 2) for this chunk's stream now (adaptive loop policy)
 
     fn write(f: ChunkFrame, w: *Wire, gpa: std.mem.Allocator) !void {
         try w.int(gpa, u64, f.start);
         try w.int(gpa, u32, @intCast(f.n));
         try w.int(gpa, u64, f.replay);
         try w.int(gpa, u8, @intFromBool(f.pre_read));
+        try w.int(gpa, u8, @intFromBool(f.loop));
     }
 
     fn read(r: *Reader) !ChunkFrame {
-        return .{ .start = @intCast(try r.int(u64)), .n = try r.int(u32), .replay = @intCast(try r.int(u64)), .pre_read = switch (try r.int(u8)) {
+        const start: usize = @intCast(try r.int(u64));
+        const n: usize = try r.int(u32);
+        const replay: usize = @intCast(try r.int(u64));
+        const pre_read: bool = switch (try r.int(u8)) {
             0 => false,
             1 => true,
             else => return error.BadFrame,
-        } };
+        };
+        const loop: bool = switch (try r.int(u8)) {
+            0 => false,
+            1 => true,
+            else => return error.BadFrame,
+        };
+        return .{ .start = start, .n = n, .replay = replay, .pre_read = pre_read, .loop = loop };
     }
 };
 
@@ -2211,6 +2254,7 @@ const FollowKey = struct {
 fn followBegin(gpa: std.mem.Allocator, r: *Reader, seqs: *[max_streams]std.ArrayList(i32), disk: ?*disk_mod.Disk, passes: *const Passes, key: *FollowKey) !struct { slot: usize, base: usize } {
     const slot: usize = try r.int(u32);
     const base: usize = @intCast(try r.int(u64));
+    const loop = try r.int(u8) != 0;
     if (slot >= max_streams) return error.BadSlot;
     try r.ids(gpa, &seqs[slot]);
     // rank 0's pictures: this rank's disk states keyed alike (its sequence holds -1 there)
@@ -2219,7 +2263,7 @@ fn followBegin(gpa: std.mem.Allocator, r: *Reader, seqs: *[max_streams]std.Array
     try r.end();
     if (!passes.aside) if (disk) |d| {
         try fill_spans.keyIds(gpa, seq, key.spans.items, &key.ids);
-        d.beginPass(std.mem.sliceAsBytes(key.ids.items), key.spans.items);
+        d.beginPass(std.mem.sliceAsBytes(key.ids.items), key.spans.items, loop);
     };
     return .{ .slot = slot, .base = base };
 }
@@ -2707,7 +2751,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     plan_diffs += 1;
                     if (oftenEnough(plan_diffs)) std.log.warn("lanes: step {d} rank 1: its Engram read-ahead plan for the chunk at {d} differs from rank 0's ({}); rank 0's orders the gathers ({d} such chunks so far)", .{ step - 1, f.start, f.pre_read, plan_diffs });
                 }
-                _ = m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read) catch |err| try refused(m, err);
+                _ = m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read, f.loop) catch |err| try refused(m, err);
             },
             .verify => {
                 const nw = try r.int(u32);
@@ -2717,6 +2761,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const head: round.HeadMode = @enumFromInt(hv);
                 const want = try r.int(u32);
                 if (want > sampling.max_candidates) return error.BadFrame;
+                const loop_on = try r.int(u8) != 0;
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
                     const s: usize = try r.int(u32);
@@ -2730,7 +2775,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 try r.end();
                 var rows = try built.build(gpa, &seqs, wins[0..nw]);
                 rows.want = want;
-                m.verify(rows, built.absorb[0..nw], .none, head) catch |err| try refused(m, err);
+                m.verify(rows, built.absorb[0..nw], .none, head, loop_on) catch |err| try refused(m, err);
                 if (m.prof) {
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
@@ -2856,14 +2901,14 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const st: pd.Load = if (held.disk) |d| d.load(s, base, key, k, &bytes) else .bad;
                 if (held.disk) |d| d.line("event=load result={s} tokens={d} bytes={d} ms={d} key={s}", .{ @tagName(st), k * model.chunk_rows, bytes, (m.now() - t0) / std.time.ns_per_ms, &pd.short(key) });
                 try held.healthy(m);
-                try peer.send(&.{@intFromEnum(st)}); // rank 0 waits for it, whatever happened here
+                try peer.send(&.{@backingInt(st)}); // rank 0 waits for it, whatever happened here
             },
             .disk_outcome => {
                 const key = try r.key();
                 const v = try r.int(u8);
                 try r.end();
                 if (v > 2) return error.BadFrame;
-                if (held.disk) |d| d.finish(key, @enumFromInt(v));
+                if (held.disk) |d| d.finish(key, @fromBackingInt(@intCast(v)));
             },
             .fill_pause => {
                 try r.end();
@@ -3198,6 +3243,7 @@ test "a pass from inside a chunk runs to that chunk's end first, then whole chun
     passModel(&m, &cfg, &w, &rings, &view);
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     var s: lanes.Stream = undefined;
+    s.loop_policy = .always;
     const Case = struct { start: usize, len: usize, rows: []const usize };
     for ([_]Case{
         .{ .start = 0, .len = 2 * c + 300, .rows = &.{ c, c, 300 } },
@@ -3291,10 +3337,37 @@ test "a resume whose extent leaves the pool and cannot move: its source goes sta
     var d: disk_mod.Disk = undefined;
     try PassDisk.open(&d, &m, root, 0);
     defer PassDisk.close(&d);
-    d.beginPass(std.mem.sliceAsBytes(key), &.{});
+    d.beginPass(std.mem.sliceAsBytes(key), &.{}, false);
     try d.tier.states.put(gpa, d.chain.items[3], .{ .k = 4, .bytes = 0, .used = 0, .status = .complete, .keys = &.{} });
+    // a pre-upgrade state under the untagged key (longer than the stock one): neither mode may see it
+    var old_chain: [4][32]u8 = undefined;
+    disk_mod.chainKeys(d.h0, std.mem.sliceAsBytes(key), &.{}, old_chain[0..]);
+    try d.tier.states.put(gpa, old_chain[3], .{ .k = 8, .bytes = 0, .used = 0, .status = .complete, .keys = &.{} });
     try std.testing.expectEqual(@as(u32, 0), diskLongest(&d, key.len, 128, 4));
     try std.testing.expectEqual(@as(u32, 4), diskLongest(&d, key.len, 128, 0));
+    // the mode is part of the disk key: a looped pass does not see the stock state, and the stock pass does
+    d.beginPass(std.mem.sliceAsBytes(key), &.{}, true);
+    try std.testing.expectEqual(@as(u32, 0), diskLongest(&d, key.len, 128, 0));
+    d.beginPass(std.mem.sliceAsBytes(key), &.{}, false);
+    try std.testing.expectEqual(@as(u32, 4), diskLongest(&d, key.len, 128, 0));
+}
+
+test "kept states match modes exactly; a cut-in mode mismatch runs from 0 instead of aborting" {
+    const loop_snap: Snap = .{ .id = 1, .at = 2048, .base = 0, .has_pass1 = true, .buf = undefined };
+    const stock_snap: Snap = .{ .id = 2, .at = 2048, .base = 0, .has_pass1 = false, .buf = undefined };
+    try std.testing.expectEqual(@as(?Refusal, .stock_state), keptModeRefusal(true, true, &stock_snap));
+    try std.testing.expectEqual(@as(?Refusal, .loop_state), keptModeRefusal(true, false, &loop_snap));
+    try std.testing.expect(keptModeRefusal(true, true, &loop_snap) == null);
+    try std.testing.expect(keptModeRefusal(true, false, &stock_snap) == null);
+    try std.testing.expect(keptModeRefusal(false, false, &loop_snap) == null);
+    try std.testing.expectEqualStrings("it was kept by a non-looped request", Refusal.stock_state.says());
+    try std.testing.expectEqualStrings("it was kept by a looped request", Refusal.loop_state.says());
+    try std.testing.expect(!cutInAbort(.stock_state, true));
+    try std.testing.expect(!cutInAbort(.loop_state, true));
+    try std.testing.expect(cutInAbort(.dropped, true));
+    try std.testing.expect(cutInAbort(.stale, true));
+    try std.testing.expect(!cutInAbort(.stock_state, false));
+    try std.testing.expect(!cutInAbort(null, true));
 }
 
 test "a cut-in whose kept state is refused, or lost at its placement, is refused before any frame (KeptStateLost)" {
@@ -3307,6 +3380,7 @@ test "a cut-in whose kept state is refused, or lost at its placement, is refused
     m.image_rows = 0;
     m.streams = 2;
     m.cfg.window = 128;
+    m.loop_resident = null;
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     defer ln.snaps.deinit(gpa);
     defer ln.streams.deinit(gpa);
@@ -3561,6 +3635,7 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.eh = null;
     m.split_min = 256; // (a split chunk orders its Engram gathers on the frame's pre_read)
     m.prefill_chunk = model.chunk_rows; // (chunkBegin's chunk; Model.open sets it from TF_DS_PREFILL_CHUNK_ROWS)
+    m.loop_resident = null;
     m.ch2 = null;
     m.gpa = std.testing.allocator; // (setSpans; a test with pictures frees m.spans)
     m.cfg.hidden = 8; // (a picture row: 16 bytes)
@@ -3609,7 +3684,7 @@ const Rank1 = struct {
     fn take(f: *Rank1) !Kind {
         const gpa = std.testing.allocator;
         var r: Reader = .{ .b = try f.peer.recvSpin(f.buf, 0) };
-        const kind: Kind = @enumFromInt(try r.int(u8));
+        const kind: Kind = @fromBackingInt(@intCast(try r.int(u8)));
         try std.testing.expectEqual(f.step, try r.int(u64));
         f.step += 1;
         const was_aside = f.passes.aside;
@@ -3697,9 +3772,9 @@ const PassDisk = struct {
 /// Rank 0's fill_begin for the prompt in `slot`, as fillStart sends it, and its own model on that pass.
 fn testBegin(ln: *Lanes, slot: usize, base: usize) !void {
     const step = ln.step;
-    try ln.beginPass(slot, base, ln.seqs[slot].items, &.{}); // (a text prompt: no pictures)
+    try ln.beginPass(slot, base, ln.seqs[slot].items, &.{}, false); // (a text prompt: no pictures)
     try std.testing.expectEqual(step + 1, ln.step);
-    if (ln.passDisk()) |d| d.beginPass(std.mem.sliceAsBytes(ln.seqs[slot].items), &.{});
+    if (ln.passDisk()) |d| d.beginPass(std.mem.sliceAsBytes(ln.seqs[slot].items), &.{}, false);
     try ln.m.fillBegin(slot, base);
     ln.m.fill_seq = ln.seqs[slot].items;
 }
@@ -3749,6 +3824,7 @@ test "after a cut-in both ranks stand on the paused pass's slot, extent and ids 
     for ([_]*lanes.Stream{ &long, &short }, [_]usize{ 1, 0 }, [_]usize{ 3 * c, 2 * c + c / 2 }) |s, slot, len| {
         s.images = &.{};
         s.prompt_len = @intCast(len);
+        s.loop_policy = .always;
         try ln.seqs[slot].resize(gpa, len);
         for (ln.seqs[slot].items, 0..) |*q, i| q.* = @intCast((i * 31 + slot) % 1000);
     }
@@ -3803,7 +3879,7 @@ test "after a cut-in both ranks stand on the paused pass's slot, extent and ids 
     try std.testing.expectEqual(Kind.fill_chunk, try r1.take());
     try std.testing.expectEqual(@as(usize, 1), r1.slot);
     try std.testing.expectEqual(cf, r1.chunk);
-    try std.testing.expectEqual(ChunkFrame{ .start = c, .n = c, .replay = 3 * c - 128, .pre_read = false }, cf);
+    try std.testing.expectEqual(ChunkFrame{ .start = c, .n = c, .replay = 3 * c - 128, .pre_read = false, .loop = true }, cf);
     try passOn(&m0, 1, base[1], ln.seqs[1].items);
     try passOn(&m1, 1, base[1], r1.seqs[1].items);
     try std.testing.expectEqualSlices(i32, ln.seqs[1].items, r1.seqs[1].items);
@@ -3867,6 +3943,8 @@ const ImageRig = struct {
         t.long.prompt_len = len;
         t.short.images = &.{};
         t.short.prompt_len = c / 2;
+        t.long.loop_policy = .always;
+        t.short.loop_policy = .always;
         try t.ln.seqs[1].resize(gpa, len);
         for (t.ln.seqs[1].items, 0..) |*q, i| q.* = @intCast((i * 31 + 1) % 1000);
         for (spans) |sp| @memset(t.ln.seqs[1].items[sp.at..][0..sp.len], -1);

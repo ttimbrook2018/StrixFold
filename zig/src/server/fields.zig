@@ -204,6 +204,17 @@ pub fn keepThinking(cx: *Cx, body: Value) errors.Refused!bool {
 
 pub const Thinking = struct { effort: ?[]const u8 = null, enable: ?bool = null };
 
+/// The request's raw effort for loop policy, before template normalization can clear an explicit ``none``.
+pub fn requestedEffort(body: Value) ?[]const u8 {
+    var requested = body.field("reasoning_effort");
+    if (requested == null) {
+        if (body.get("chat_template_kwargs")) |kwargs| {
+            if (kwargs == .object) requested = kwargs.field("reasoning_effort");
+        }
+    }
+    return if (requested) |e| e.str() else null;
+}
+
 /// ``thinking_fields``: a request's effort and thinking switch where it sets them.
 pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.Refused!Thinking {
     var out: Thinking = .{};
@@ -350,4 +361,7 @@ test "a top-level thinking switch, as DeepSeek's API sends it; chat_template_kwa
         try std.testing.expectEqual(c[1], got.enable);
         if (c[2]) |e| try std.testing.expectEqualStrings(e, got.effort.?) else try std.testing.expect(got.effort == null);
     }
+    const raw_none = (try json.parse(a, "{\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":\"none\"}")).ok;
+    try std.testing.expectEqualStrings("none", requestedEffort(raw_none).?);
+    try std.testing.expect((try thinkingFields(&cx, raw_none, &.{})).effort == null);
 }

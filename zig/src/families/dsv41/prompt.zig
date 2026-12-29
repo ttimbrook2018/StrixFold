@@ -20,6 +20,8 @@ const tri_hc = @import("tri_hc.zig");
 const tri_norm = @import("tri_norm.zig");
 const tri_aux = @import("tri_aux.zig");
 const tri_attn = @import("tri_attn.zig");
+const loop_lora = @import("loop_lora.zig");
+const loop_ops = @import("loop_ops.zig");
 const tri_markov = @import("tri_markov.zig");
 const exl3_prefill = @import("exl3_prefill.zig");
 const exl3_experts = @import("exl3_experts.zig");
@@ -217,6 +219,11 @@ pub fn overlap(sp: Span, start: usize, n: usize) ?[2]usize {
     return if (lo < hi) .{ lo - start, hi - start } else null;
 }
 
+/// When the loop path is active (r5a)
+pub var loop_r5a = false;
+pub var grouped_slot: usize = 0;
+pub var grouped_pdl = true;
+pub var grouped_pdl_gate = false;
 pub const Chunk = struct {
     cap: usize,
     spans: []const Span = &.{}, // the prompt's image spans (absolute positions)
@@ -332,6 +339,7 @@ pub const Chunk = struct {
     head_l: u64 = 0, // fp32 [1, this rank's vocabulary columns]: its logits
     head_g: u64 = 0, // fp32 [world, 1, columns]: their gather (the prompt's logits, rank after rank)
     pending: bool = false, // gm holds a MoE gather whose post is not in h yet
+    attn_world: usize = 0, // ffnMixesWorld's gather width: 1 after a loop row-parallel reduction, else the TP world
     // the last moe()'s router input (what tri_norm.route read): fp32 chunk sums [n, route_kc, E] (rowmm_gate, a
     // decode-sized chunk), else fp32 logits [n, E] (route_kc 0: hipBLAS / cuBLAS, or rowmm2's fallback)
     route_in: u64 = 0,
@@ -483,6 +491,11 @@ pub const Chunk = struct {
         ch.pick_vl = if (scratch) |o| o.pick_vl else try a.take(cap * sl * 4);
         ch.wts_vl = if (scratch) |o| o.wts_vl else try a.take(cap * sl * 4);
         ch.pm = if (in_place_hip) 0 else try a.take(cap * d * 4);
+        // the loop's MoE (r5a) compacts routed slots into pick_r/wts_r even when the checkpoint has a shared expert.
+        if (loop_r5a and ch.pick_r == 0) {
+            ch.pick_r = try a.take(cap * (sl - 1) * 4);
+            ch.wts_r = try a.take(cap * (sl - 1) * 4);
+        }
         // the MoE gather shares the attention gather's registered buffer only on the bulk transport (a bulk ticket);
         // elsewhere its own buffer, so the two gathers can overlap as before
         ch.gm = if (gpu.backend == .hip and e.world == 2 and two2d(e) == null and e.comm.directBuffers()) ch.ga else try a.takeComm(e.world * cap * d * 4);
@@ -629,6 +642,21 @@ pub const Chunk = struct {
                 wo_k += wo.k;
             };
             max_xk = @max(max_xk, wo_k);
+            // the loop's shared views (loopSharedTotal) run via matmulShared; size unpack when gemm misses.
+            if (loop_r5a and lay.shared == null) {
+                const xp = &lay.experts;
+                for (xp.shared_k2) |k2| {
+                    if (k2 == 0) continue;
+                    const miss = k2 >= e.pf.gemm.len or
+                        ((e.pf.shared_gemm[k2][0] == null and e.pf.gemm[k2][0] == null) or
+                        (e.pf.shared_gemm[k2][1] == null and e.pf.gemm[k2][1] == null));
+                    if (miss) {
+                        need_unpack = true;
+                        max_kn = @max(max_kn, @as(usize, xp.dims) * xp.width);
+                        max_kn = @max(max_kn, @as(usize, xp.down_k) * xp.down_n);
+                    }
+                }
+            }
         }
         ch.ws = .{
             .xh = try a.take(cap * max_xk * 2),
@@ -724,7 +752,7 @@ fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max
     ls[11] = lay.idx_wk;
     ls[12] = lay.engram_wkv;
     if (lay.shared) |sh| {
-        // the shared expert alone: gate and up as one group
+        // the shared expert alone: gate and up as one group (the routed table's last expert when stored there)
         const g = [_]weights.Linear{ sh.w1, sh.w3 };
         max_gk.* = @max(max_gk.*, sh.w1.k + sh.w3.k);
         max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&g, 128));
@@ -1148,6 +1176,11 @@ pub fn attentionPrepare(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Sh
 /// ZIP's preceding gather may overlap the query projections and local index scoring. It is drained only before
 /// exchanging indices; the next attention ticket must not have been reserved yet.
 pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, previous: ?*?coll.Coll.Pending) !void {
+    return attentionPreparePendingLo(e, ch, cs, sh, li, ring, floor, kv_done, previous, null, null);
+}
+
+/// attentionPreparePending with a loop visit's LoRA (lora null: stock).
+fn attentionPreparePendingLo(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, previous: ?*?coll.Coll.Pending, lora: ?*const loop_lora.Layer, lx: ?*const loop_lora.Ctx) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1155,6 +1188,9 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
     const hd = c.head_dim;
     const rd = c.rope_dim;
     const hl = e.heads();
+    ch.attn_world = e.world;
+    if (lora != null and lx == null) return error.NoLoopContext;
+    if (lora != null and two2d(e) != null) return error.LoopNeedsTp2;
     // _cs: the layer's RoPE kind (compressed layers rotate by the compressed table) for every rotation it makes
     const rope = if (lay.ratio != 0) e.compressed else e.plain;
     const ring_rows = c.window + ring_extra;
@@ -1164,7 +1200,7 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
     const below = floor > start -| (c.window - 1);
     const ring_mode = n <= ring_extra and !(replay_floor and below);
     const one_split = !ring_mode and n <= tri.decode_rows;
-    const split_plan = try indexRowPlan(e, ch, li);
+    const split_plan = if (lora == null) try indexRowPlan(e, ch, li) else null;
     var idx_pend: ?coll.Coll.Pending = null;
     var split_kk: usize = 0;
     var comp: tri_attn.Comp = .none;
@@ -1204,6 +1240,7 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
         } else {
             try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
         }
+        if (lora) |l| if (l.in_a != 0) try loopAttnIn(e, ch, lx.?, l, ch.x, c.hidden, ch.qa, lay.wq_a.n, ch.y, hd, n);
         try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
         if (n > 128 and lay.ratio != 0 and lay.idx_wq_b != null and (start + n) / lay.ratio > 0 and (start + n) / lay.ratio <= ch.max_comp) {
             const wqb = lay.idx_wq_b.?;
@@ -1212,6 +1249,7 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
         } else {
             try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
         }
+        if (lora) |l| if (l.wq_b.a != 0) try loopWqB(e, ch, lx.?, l, ch.qr, lay.wq_a.n, ch.q, hl * hd, n);
         try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
     }
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
@@ -1317,6 +1355,115 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
         const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
+    if (lora) |l| if (l.wo_a_a != 0 or l.fused.wo_a_a != 0) try loopWoA(e, ch, lx.?, l, ch.o, hl * hd, gk, ch.u, uw, lay.wo_a[0].n, groups, n);
+}
+
+/// attention with a loop visit's LoRA (lora null: stock).
+pub fn attentionLo(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, lora: ?*const loop_lora.Layer, lx: ?*const loop_lora.Ctx) !void {
+    try attentionPreparePendingLo(e, ch, cs, sh, li, ring, floor, kv_done, null, lora, lx);
+    const lay = e.w.layers[li];
+    if (two2d(e)) |t| return t.woB(e, ch, lay);
+    try attentionOutputRange(e, ch, li, 0, ch.n);
+    if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), e.c.hidden, ch.attnOut(e), e.c.hidden, e.c.hidden, ch.n, false);
+    if (lora) |l| if (l.wo_b.a != 0 or l.fused.wo_b.a != 0) try loopWoB(e, ch, lx.?, l, ch.u, lay.groups * lay.wo_a[0].n, ch.attnOut(e), e.c.hidden, ch.n);
+}
+
+/// wq_a's and wkv's deltas of x into the bf16 base outputs: one packed [A1 | A2] lora_a, each half's lora_b.
+pub fn loopAttnIn(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, x: u64, ldx: usize, qa: u64, ld_qa: usize, ykv: u64, ld_kv: usize, rows: usize) !void {
+    _ = ch;
+    const c = e.c;
+    const r = loop_ops.lora_rank;
+    if (lx.fused) {
+        const f = &l.fused;
+        if (rows >= loop_lora.fused_min_rows) {
+            // fused BF16 : t [rows, 2r] bf16 = x @ in_a^T ; qa += t[:, 0:r] @ wq_a_b^T ; ykv += t[:, r:2r] @ wkv_b^T
+            if (comptime gpu.backend == .hip) {
+                try e.blas.gemmBf16OutBf16(f.in_a, x, ldx, lx.t, 2 * r, rows, c.hidden, 2 * r, false);
+                try e.blas.gemmBf16OutBf16(f.wq_a_b, loop_ops.packedHalfBf16(lx.t, 0), 2 * r, qa, ld_qa, rows, r, c.q_lora, true);
+                try e.blas.gemmBf16OutBf16(f.wkv_b, loop_ops.packedHalfBf16(lx.t, 1), 2 * r, ykv, ld_kv, rows, r, c.head_dim, true);
+                return;
+            }
+        }
+        if (lx.decode_bf16) {
+            try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = ldx, .x_kind = .bf16, .a = f.in_a, .a_kind = .bf16_t, .k = c.hidden, .c = 32, .t = lx.t, .rows = rows });
+            try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 0), .t_ld = 32, .b = f.wq_a_b, .b_kind = .bf16_t, .n = c.q_lora, .scale = lx.scale, .out = qa, .ldo = ld_qa, .out_kind = .bf16, .rows = rows });
+            try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 1), .t_ld = 32, .b = f.wkv_b, .b_kind = .bf16_t, .n = c.head_dim, .scale = lx.scale, .out = ykv, .ldo = ld_kv, .out_kind = .bf16, .rows = rows });
+            return;
+        }
+    }
+    try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = ldx, .x_kind = .bf16, .a = l.in_a, .a_kind = .f32_t, .k = c.hidden, .c = 32, .t = lx.t, .rows = rows });
+    try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 0), .t_ld = 32, .b = l.wq_a_b, .n = c.q_lora, .scale = lx.scale, .out = qa, .ldo = ld_qa, .out_kind = .bf16, .rows = rows });
+    try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 1), .t_ld = 32, .b = l.wkv_b, .n = c.head_dim, .scale = lx.scale, .out = ykv, .ldo = ld_kv, .out_kind = .bf16, .rows = rows });
+}
+
+/// wq_b's delta of q's RMSNorm rows qr into q, before q's RoPE.
+pub fn loopWqB(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, qr: u64, ld_qr: usize, q: u64, ld_q: usize, rows: usize) !void {
+    _ = ch;
+    const r = loop_ops.lora_rank;
+    if (lx.fused) {
+        const f = &l.fused;
+        if (rows >= loop_lora.fused_min_rows) {
+            if (comptime gpu.backend == .hip) {
+                try e.blas.gemmBf16OutBf16(f.wq_b.a, qr, ld_qr, lx.t, r, rows, f.wq_b.k, r, false);
+                try e.blas.gemmBf16OutBf16(f.wq_b.b, lx.t, r, q, ld_q, rows, r, f.wq_b.n, true);
+                return;
+            }
+        }
+        if (lx.decode_bf16) {
+            try loop_ops.loraA(&lx.k, e.s, .{ .x = qr, .ldx = ld_qr, .x_kind = .bf16, .a = f.wq_b.a, .a_kind = .bf16_t, .k = f.wq_b.k, .c = r, .t = lx.t, .rows = rows });
+            try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = f.wq_b.b, .b_kind = .bf16_t, .n = f.wq_b.n, .scale = lx.scale, .out = q, .ldo = ld_q, .out_kind = .bf16, .rows = rows });
+            return;
+        }
+    }
+    try loop_ops.loraA(&lx.k, e.s, .{ .x = qr, .ldx = ld_qr, .x_kind = .bf16, .a = l.wq_b.a, .a_kind = .f32_t, .k = l.wq_b.k, .c = loop_ops.lora_rank, .t = lx.t, .rows = rows });
+    try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = loop_ops.lora_rank, .b = l.wq_b.b, .n = l.wq_b.n, .scale = lx.scale, .out = q, .ldo = ld_q, .out_kind = .bf16, .rows = rows });
+}
+
+/// wo_a's grouped delta of the inverse-RoPE'd attention rows o into u's local group columns.
+pub fn loopWoA(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, o: u64, ld_o: usize, gk: usize, u: u64, uw: usize, o_rank: usize, groups: usize, rows: usize) !void {
+    _ = ch;
+    const r = loop_ops.lora_rank;
+    if (lx.fused) {
+        const f = &l.fused;
+        if (rows >= loop_lora.fused_min_rows) {
+            // two strided-batched GEMMs over the groups: t_g [rows, r] = o_g @ wo_a_a_g^T ; u_g += t_g @ wo_a_b_g^T
+            if (comptime gpu.backend == .hip) {
+                try e.blas.gemmBf16StridedBatched(f.wo_a_a, r * gk, o, ld_o, gk, lx.t, r, rows * r, rows, gk, r, groups, false);
+                try e.blas.gemmBf16StridedBatched(f.wo_a_b, o_rank * r, lx.t, r, rows * r, u, uw, o_rank, rows, r, o_rank, groups, true);
+                return;
+            }
+        }
+        if (lx.decode_bf16) {
+            try loop_ops.loraA(&lx.k, e.s, .{ .x = o, .ldx = ld_o, .x_kind = .bf16, .a = f.wo_a_a, .a_kind = .bf16_t, .k = gk, .c = r, .t = lx.t, .rows = rows, .groups = groups, .x_gstride = gk, .a_gstride = gk * r });
+            try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = f.wo_a_b, .b_kind = .bf16_t, .n = o_rank, .scale = lx.scale, .out = u, .ldo = uw, .out_kind = .bf16, .rows = rows, .groups = groups, .t_gstride = rows * r, .b_gstride = r * o_rank, .o_gstride = o_rank });
+            return;
+        }
+    }
+    try loop_ops.loraA(&lx.k, e.s, .{ .x = o, .ldx = ld_o, .x_kind = .bf16, .a = l.wo_a_a, .a_kind = .f32_t, .k = gk, .c = r, .t = lx.t, .rows = rows, .groups = groups, .x_gstride = gk, .a_gstride = gk * r });
+    try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = l.wo_a_b, .n = o_rank, .scale = lx.scale, .out = u, .ldo = uw, .out_kind = .bf16, .rows = rows, .groups = groups, .t_gstride = rows * r, .b_gstride = r * o_rank, .o_gstride = o_rank });
+}
+
+/// wo_b's delta of u (bf16 [rows, uw]) added to this rank's fp32 row-split partial `out` [rows, D].
+pub fn loopWoB(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: *const loop_lora.Layer, u: u64, uw: usize, out: u64, d: usize, rows: usize) !void {
+    _ = ch;
+    const r = loop_ops.lora_rank;
+    if (lx.fused) {
+        const f = &l.fused;
+        if (rows >= loop_lora.fused_min_rows) {
+            if (comptime gpu.backend == .hip) {
+                try e.blas.gemmBf16OutBf16(f.wo_b.a, u, uw, lx.t, r, rows, f.wo_b.k, r, false);
+                try e.blas.gemmBf16(f.wo_b.b, lx.t, r, out, d, rows, r, d, true); // fp32 out (the row-parallel partial)
+                return;
+            }
+        }
+        if (lx.decode_bf16) {
+            try loop_ops.loraA(&lx.k, e.s, .{ .x = u, .ldx = uw, .x_kind = .bf16, .a = f.wo_b.a, .a_kind = .bf16_t, .k = f.wo_b.k, .c = r, .t = lx.t, .rows = rows });
+            try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = f.wo_b.b, .b_kind = .bf16_t, .n = d, .scale = lx.scale, .out = out, .ldo = d, .out_kind = .f32, .rows = rows });
+            return;
+        }
+    }
+    try loop_ops.loraA(&lx.k, e.s, .{ .x = u, .ldx = uw, .x_kind = .bf16, .a = l.wo_b.a, .a_kind = .f32_t, .k = l.wo_b.k, .c = loop_ops.lora_rank, .t = lx.t, .rows = rows });
+    try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = loop_ops.lora_rank, .b = l.wo_b.b, .n = d, .scale = lx.scale, .out = out, .ldo = d, .out_kind = .f32, .rows = rows });
 }
 
 /// kv_source_update of a kv-source layer on the chunk (no earlier pending row: a chunk starting on a group boundary):
@@ -1574,9 +1721,14 @@ pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64, site: coll
 /// Layer `li`'s FFN mixes: hc_pre_pf with the gathered attention partials posted into the streams first; x the MoE's
 /// input rows, pre_f / post / comb the FFN's.
 pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
+    return ffnMixesWorld(e, ch, li, e.world);
+}
+
+/// Layer `li`'s FFN mixes: hc_pre_pf with gathered attention partials posted into the streams; x the MoE's input rows.
+pub fn ffnMixesWorld(e: *const Engine, ch: *Chunk, li: usize, world: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
-    const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, .{ .gathered = ch.ga, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
+    const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, .{ .gathered = ch.ga, .world = world, .h_out = ch.h_alt }, ch.n, c.hidden);
     swapStreams(ch, src);
 }
 
@@ -1610,6 +1762,12 @@ fn moeRouting(e: *const Engine, ch: *Chunk, li: usize) !void {
 }
 
 pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+    return moeLora(e, ch, li, null, null);
+}
+
+/// moe with a loop visit's LoRA (lo null: stock).
+pub fn moeLora(e: *const Engine, ch: *Chunk, li: usize, lo: ?*const loop_lora.Layer, lx: ?*const loop_lora.Ctx) !void {
+    if (lo) |l| return moeLo(e, ch, li, l, lx orelse return error.NoLoopContext);
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1686,6 +1844,141 @@ fn pfHist(e: *const Engine, ch: *const Chunk, li: usize, ne: usize) !void {
 pub fn compactSlots(e: *const Engine, pick: u64, wts: u64, pick_r: u64, wts_r: u64, slots: usize, rows: usize) !void {
     try e.ops.copyRows(e.s, pick, slots * 4, pick_r, (slots - 1) * 4, (slots - 1) * 4, rows);
     try e.ops.copyRows(e.s, wts, slots * 4, wts_r, (slots - 1) * 4, (slots - 1) * 4, rows);
+}
+
+/// A LoRA visit's MoE: route with the shared slot out of range
+fn moeLo(e: *const Engine, ch: *Chunk, li: usize, l: *const loop_lora.Layer, lx: *const loop_lora.Ctx) !void {
+    const lay = e.w.layers[li];
+    const c = e.c;
+    const n = ch.n;
+    const d = c.hidden;
+    const sl = e.slots();
+    if (two2d(e) != null) return error.LoopNeedsTp2;
+    const shared_id = (lay.experts.count + 15) / 16 * 16;
+    var kc: usize = 0;
+    if (n <= tri.decode_rows) {
+        kc = try tri_norm.rowmmGate(e.t, ch.x, d, lay.gate_w, ch.gl, n, d, c.experts);
+        try tri_norm.route(e.t, ch.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
+    } else {
+        if (!try tri_norm.gateLogits(e.t, ch.x, lay.gate_w, ch.logits, n, d, c.experts)) {
+            try e.ops.toF32(e.s, ch.x, ch.xf, n * d);
+            try e.ops.f16ToF32(e.s, lay.gate_w, ch.gate_f, c.experts * d);
+            try e.blas.xwT(ch.xf, ch.gate_f, ch.logits, n, d, c.experts);
+        }
+        try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
+    }
+    ch.route_in = if (n <= tri.decode_rows) ch.gl else ch.logits;
+    ch.route_kc = kc;
+    try routeSpans(e, ch, lay, shared_id, sl, kc);
+    // The routed table holds no out-of-range shared slot: compact the routed slots alone; shared expert is separate.
+    try compactSlots(e, ch.pick, ch.wts, ch.pick_r, ch.wts_r, sl, n);
+    const rslots = c.top_k;
+    var xs = ch.xs;
+    xs.slots = rslots;
+    const shared_add = try loopSharedTotal(e, ch, ch.x, n, l, lx);
+    const add = shared_add;
+    // Routed experts over routed slots (sl - 1) with the loop shared output added in combine (store_y false).
+    var xsd = ch.xsd;
+    xsd.slots = sl - 1;
+    if (n >= exl3_experts.exact_rows) {
+        try exl3_experts.promptAdd(e.ex, e.s, lay.experts, xs, ch.x, d, ch.pick_r, ch.wts_r, ch.moeOut(e), n, c.swiglu_limit, add);
+    } else {
+        try exl3_experts.decodeOpts(e.ex, e.s, lay.experts, xsd, ch.x, d, ch.pick_r, ch.wts_r, ch.moeOut(e), n, c.swiglu_limit, add, false);
+    }
+    if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
+}
+
+/// The loop's shared-expert views through exl3_linear's GEMV path (rot_many + glinear) on m <= 128 rows.
+fn loopGemm(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType, ctrs: []const u64) !void {
+    if (m == 0 or m > 128 or ls.len > 4) return error.NotADecodeWindow;
+    var calls: [4]exl3_linear.Call = undefined;
+    var off: usize = 0;
+    const xh0 = ch.gxh;
+    for (ls, 0..) |l, i| {
+        calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = xh0 + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = ctrs[i] };
+        off += m * l.k;
+    }
+    const pdl = grouped_pdl and !grouped_pdl_gate;
+    if (grouped_pdl_gate) grouped_pdl_gate = false;
+    const z0 = ch.gz;
+    try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, pdl);
+    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, z0, pdl, true);
+}
+
+/// The shared expert with its LoRA, this rank's fp32 row-split partial (Kalibrated's loopShared): gate/up, SwiGLU
+pub fn loopSharedTotal(e: *const Engine, ch: *const Chunk, x: u64, n: usize, l: *const loop_lora.Layer, lx: *const loop_lora.Ctx) !u64 {
+    const c = e.c;
+    const d = c.hidden;
+    const sh = l.sh_gate;
+    const sh3 = l.sh_up;
+    const sh2 = l.sh_down;
+    const il: usize = sh.n;
+    // fp32 scratch: the chunk's own pm/pa are 0 on HIP (in_place_hip); the loop's region carries sh_tmp_g/sh_tmp_u.
+    const pm_ = if (ch.pm != 0) ch.pm else lx.sh_tmp_g;
+    const pa_ = if (ch.pa != 0) ch.pa else lx.sh_tmp_u;
+    if (pm_ == 0 or pa_ == 0) return error.LoopNoSharedScratch;
+    const gemv = n < loop_lora.fused_min_rows;
+    if (gemv and sh.dense == 0 and sh3.dense == 0) {
+        try loopGemm(e, ch, n, &.{ sh, sh3 }, &.{ x, x }, &.{ d, d }, &.{ pm_, pa_ }, &.{ il, il }, &.{ .f32, .f32 }, &.{ lx.sh_cnt_g, lx.sh_cnt_u });
+    } else {
+        if (sh.dense != 0) {
+            try mmRows(e, ch, n, sh, x, d, pm_, .fp32, il);
+        } else if (gemv) {
+            try loopGemm(e, ch, n, &.{sh}, &.{x}, &.{d}, &.{pm_}, &.{il}, &.{.f32}, &.{lx.sh_cnt_g});
+        } else {
+            try exl3_prefill.matmulShared(e.pf, e.t, ch.ws, sh, x, .bf16, d, pm_, .fp32, il, n);
+        }
+        if (sh3.dense != 0) {
+            try mmRows(e, ch, n, sh3, x, d, pa_, .fp32, il);
+        } else if (gemv) {
+            try loopGemm(e, ch, n, &.{sh3}, &.{x}, &.{d}, &.{pa_}, &.{il}, &.{.f32}, &.{lx.sh_cnt_u});
+        } else {
+            try exl3_prefill.matmulShared(e.pf, e.t, ch.ws, sh3, x, .bf16, d, pa_, .fp32, il, n);
+        }
+    }
+    if (l.sh_a != 0 or l.fused.sh_a != 0) {
+        const r = loop_ops.lora_rank;
+        if ((comptime gpu.backend == .hip) and lx.fused and n >= loop_lora.fused_min_rows) {
+            const f = &l.fused;
+            try e.blas.gemmBf16OutBf16(f.sh_a, x, d, lx.t, 2 * r, n, d, 2 * r, false);
+            try e.blas.gemmBf16(f.w1_b, loop_ops.packedHalfBf16(lx.t, 0), 2 * r, pm_, il, n, r, il, true);
+            try e.blas.gemmBf16(f.w3_b, loop_ops.packedHalfBf16(lx.t, 1), 2 * r, pa_, il, n, r, il, true);
+        } else if (lx.fused and lx.decode_bf16) {
+            const f = &l.fused;
+            try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = d, .x_kind = .bf16, .a = f.sh_a, .a_kind = .bf16_t, .k = d, .c = 32, .t = lx.t, .rows = n });
+            try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 0), .t_ld = 32, .b = f.w1_b, .b_kind = .bf16_t, .n = il, .scale = lx.scale, .out = pm_, .ldo = il, .out_kind = .f32, .rows = n });
+            try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 1), .t_ld = 32, .b = f.w3_b, .b_kind = .bf16_t, .n = il, .scale = lx.scale, .out = pa_, .ldo = il, .out_kind = .f32, .rows = n });
+        } else {
+            try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = d, .x_kind = .bf16, .a = l.sh_a, .a_kind = .f32_t, .k = d, .c = 32, .t = lx.t, .rows = n });
+            try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 0), .t_ld = 32, .b = l.w1_b, .n = il, .scale = lx.scale, .out = pm_, .ldo = il, .out_kind = .f32, .rows = n });
+            try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 1), .t_ld = 32, .b = l.w3_b, .n = il, .scale = lx.scale, .out = pa_, .ldo = il, .out_kind = .f32, .rows = n });
+        }
+    }
+    const dk = e.dk orelse return error.NoDenseKernels;
+    try dense.swiglu(dk, e.s, pm_, pa_, il, lx.sh_hh, il, n, il, c.swiglu_limit);
+    if (sh2.dense != 0) {
+        try mmRows(e, ch, n, sh2, lx.sh_hh, il, lx.sh_out, .fp32, d);
+    } else if (gemv) {
+        try loopGemm(e, ch, n, &.{sh2}, &.{lx.sh_hh}, &.{il}, &.{lx.sh_out}, &.{d}, &.{.f32}, &.{lx.sh_cnt_d});
+    } else {
+        try exl3_prefill.matmulShared(e.pf, e.t, ch.ws, sh2, lx.sh_hh, .bf16, il, lx.sh_out, .fp32, d, n);
+    }
+    if (l.w2.a != 0 or l.fused.w2.a != 0) {
+        const r = loop_ops.lora_rank;
+        if ((comptime gpu.backend == .hip) and lx.fused and n >= loop_lora.fused_min_rows) {
+            const f = &l.fused;
+            try e.blas.gemmBf16OutBf16(f.w2.a, lx.sh_hh, il, lx.t, r, n, f.w2.k, r, false);
+            try e.blas.gemmBf16(f.w2.b, lx.t, r, lx.sh_out, d, n, r, d, true);
+        } else if (lx.fused and lx.decode_bf16) {
+            const f = &l.fused;
+            try loop_ops.loraA(&lx.k, e.s, .{ .x = lx.sh_hh, .ldx = il, .x_kind = .bf16, .a = f.w2.a, .a_kind = .bf16_t, .k = f.w2.k, .c = r, .t = lx.t, .rows = n });
+            try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = f.w2.b, .b_kind = .bf16_t, .n = d, .scale = lx.scale, .out = lx.sh_out, .ldo = d, .out_kind = .f32, .rows = n });
+        } else {
+            try loop_ops.loraA(&lx.k, e.s, .{ .x = lx.sh_hh, .ldx = il, .x_kind = .bf16, .a = l.w2.a, .a_kind = .f32_t, .k = l.w2.k, .c = r, .t = lx.t, .rows = n });
+            try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = l.w2.b, .n = d, .scale = lx.scale, .out = lx.sh_out, .ldo = d, .out_kind = .f32, .rows = n });
+        }
+    }
+    return lx.sh_out;
 }
 
 /// A shared expert's scratch: gate and up (fp32 [rows, I]) and their activation (bf16 [rows, I]).

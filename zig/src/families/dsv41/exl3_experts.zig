@@ -398,12 +398,18 @@ fn i32a(a: *gpu.Args, v: usize) void {
 /// expert outputs weighted by wts, summed in slot order. x bf16 [R, D] (row stride x_stride elements), pick int32 and
 /// wts fp32 [R, slots] contiguous; every pick an expert id (the shared expert is the last).
 pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    return promptAdd(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit, 0);
+}
+
+/// prompt with an fp32 [rows, D] partial added in the down-combine (the loop's shared expert; 0: none).
+pub fn promptAdd(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64) !void {
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = ex.count;
     const slots = sc.slots;
     if (r < exact_rows or r > sc.rows) return error.NotAPromptChunk;
-    if (k.pf) |*pf| if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| return promptPf(pf, s, plan);
+    // the fused prompt experts (pf) have no `add` in their ABI: take them only when there is nothing to add
+    if (k.pf) |*pf| if (add == 0) if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| return promptPf(pf, s, plan);
     if (slots > 32 or i % 128 != 0 or d % 128 != 0) return error.UnsupportedShape;
     const cgu = try config(d, i, true);
     const cd = try config(i, d, false);
@@ -473,7 +479,7 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch
     if (n_d > 0) try launch(down, s, .{ 1, d / 128, n_d }, 4 * 32, &a);
 
     a = .{};
-    for ([_]u64{ sc.z, pick, ex.svh_d, sc.no_y, wts, 0, out }) |v| a.add(v);
+    for ([_]u64{ sc.z, pick, ex.svh_d, sc.no_y, wts, add, out }) |v| a.add(v);
     for ([_]usize{ p, d, 1, e, slots, 0 }) |v| i32a(&a, v);
     try launch(k.down_combine, s, .{ r, d / 128, 1 }, 32 * slots, &a);
 }
@@ -627,8 +633,33 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeS
     for (&ls, fs) |*l, f| try gpu.launch.launch(f, l.cfg, s, &l.args);
 }
 
+/// `decode` with an optional fp32 [R, D] `add` in down-combine and optional `store_y` toggle.
+pub fn decodeOpts(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64, store_y: bool) !void {
+    const r_fused = range(@min(ex.k2_gu[0], ex.k2_d[0]), @max(ex.k2_gu[1], ex.k2_d[1]));
+    if (sc.fused_ctl != 0 and !SplitRows.takes(sc.split_rows, ex, r)) if (k.cp_fused[r_fused]) |kf| {
+        var pair = try decodeFusedLaunchesOpts(ex, sc, x, x_stride, pick, wts, out, r, limit, add, store_y);
+        try gpu.launch.launch(k.decode_prep, pair.prep.cfg, s, &pair.prep.args);
+        try gpu.launch.launch(kf, pair.fused.cfg, s, &pair.fused.args);
+        return;
+    };
+    var ls = try decodeLaunchesOpts(ex, sc, x, x_stride, pick, wts, out, r, limit, add, store_y);
+    var fs: [3]gpu.Function = undefined;
+    for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
+        .prep => k.decode_prep,
+        .gate_up => k.cp[l.range][0] orelse return error.MissingKernel,
+        .down => k.cp[l.range][1] orelse return error.MissingKernel,
+    };
+    for (&ls, fs) |*l, f| try gpu.launch.launch(f, l.cfg, s, &l.args);
+}
+
 /// decode's persistent fused two-launch pair (decode_prep + grouped_cp_fused).
 pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !struct { prep: DecodeLaunch, fused: FusedDecodeLaunch } {
+    const p = try decodeFusedLaunchesOpts(ex, sc, x, x_stride, pick, wts, out, r, limit, 0, true);
+    return .{ .prep = p.prep, .fused = p.fused };
+}
+
+/// decodeFusedLaunches with the down combine's `add` and `store_y` (decodeOpts' loop visits).
+pub fn decodeFusedLaunchesOpts(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64, store_y: bool) !struct { prep: DecodeLaunch, fused: FusedDecodeLaunch } {
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = ex.count;
@@ -649,8 +680,8 @@ pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_str
     for ([_]usize{ d, slots, e, r }) |v| i32a(&prep, v);
     for ([_]u64{ sc.ids, sc.count, sc.members }) |v| prep.add(v);
     i32a(&prep, r);
-    for ([_]u64{ wts, sc.y, 0, out }) |v| prep.add(v);
-    for ([_]usize{ d, 1 }) |v| i32a(&prep, v);
+    for ([_]u64{ wts, sc.y, add, out }) |v| prep.add(v);
+    for ([_]usize{ d, @intFromBool(store_y) }) |v| i32a(&prep, v);
     prep.add(sc.epoch);
     const prep_warps = prep_threads / 32;
     const blocks = 1 + (p * (d / 128) * 2 + prep_warps - 1) / prep_warps;
@@ -672,7 +703,9 @@ pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_str
         .svh_d = ex.svh_d,
         .y = sc.y,
         .wts = wts,
+        .add = add,
         .out = out,
+        .store_y = @intFromBool(store_y),
         .cnt = sc.cnt_gu,
         .ready = sc.ready,
         .ready_cnt = sc.ready_cnt,
@@ -689,6 +722,11 @@ pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_str
 /// decode's three launches in order: experts.py _routed_fused, experts.cu exl3x_decode_prep_cuda and
 /// exl3x_grouped_decode_cuda, experts_grouped.cuh grouped_cp_launch.
 pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) ![3]DecodeLaunch {
+    return decodeLaunchesOpts(ex, sc, x, x_stride, pick, wts, out, r, limit, 0, true);
+}
+
+/// decodeLaunches with decode_prep's and the down epilogue's `add` and `store_y` (decodeOpts).
+pub fn decodeLaunchesOpts(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64, store_y: bool) ![3]DecodeLaunch {
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = ex.count;
@@ -713,8 +751,8 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: 
     for ([_]usize{ d, slots, e, r }) |v| i32a(&prep, v);
     for ([_]u64{ sc.ids, sc.count, sc.members }) |v| prep.add(v);
     i32a(&prep, r); // maxm: the member lists' stride
-    for ([_]u64{ wts, sc.y, 0, out }) |v| prep.add(v); // no add
-    for ([_]usize{ d, 1 }) |v| i32a(&prep, v); // store_y: a slot that is not routed adds the y it finds
+    for ([_]u64{ wts, sc.y, add, out }) |v| prep.add(v); // add: 0 unless the loop adapter's shared expert
+    for ([_]usize{ d, @intFromBool(store_y) }) |v| i32a(&prep, v); // store_y 1: a slot that is not routed adds the y it finds
     prep.add(sc.epoch);
     const prep_warps = prep_threads / 32;
     const blocks = 1 + (p * (d / 128) * 2 + prep_warps - 1) / prep_warps;
@@ -735,7 +773,7 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: 
     var dn: gpu.Args = .{};
     for ([_]u64{ sc.xd, sc.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z }) |v| dn.add(v);
     for ([_]usize{ i, d, p, 1, r, slots }) |v| i32a(&dn, v);
-    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
+    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .add = add, .out = out, .store_y = @intFromBool(store_y), .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
 
     return .{
         .{ .kernel = .prep, .cfg = .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = prep_threads }, .shared = @intCast(2 * p * 4) }, .args = prep },
@@ -840,6 +878,20 @@ test "TF_DS_EXPERTS_SPLIT_ROWS: the setting, and which calls split" {
         ex.k2_gu = b.gu;
         ex.k2_d = b.d;
         for ([_]usize{ 0, 1, 8, 12, 63 }) |least| for (1..exact_rows) |r| try std.testing.expectEqual(b.splits and least != 0 and r >= least, SplitRows.takes(least, ex, r));
+    }
+}
+
+test "decodeOpts honors TF_DS_EXPERTS_SPLIT_ROWS on loop visits" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var f: FakeDecode = undefined;
+    f.init();
+    defer f.deinit();
+    const s: gpu.Stream = .{ .d = &f.driver, .handle = @ptrFromInt(0x1000) };
+    var sc = FakeDecode.scratch;
+    sc.split_rows = 12;
+    for ([_]usize{ 11, 12, 16 }) |r| {
+        try decodeOpts(&f.k, s, FakeDecode.table, sc, 1, 5120, 1, 1, 1, r, 10, 1, false);
+        try f.expect(r >= 12);
     }
 }
 
