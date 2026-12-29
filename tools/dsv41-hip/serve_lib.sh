@@ -234,6 +234,14 @@ PY
 
 # serve_loop_load: normalize and validate the R5-A loop settings (called at the end of serve_load).
 serve_loop_load() {
+  # Older conf files may omit these keys. Clear ambient values for omitted keys and
+  # initialize every key so nounset shells see the same empty defaults.
+  local key
+  for key in LOOP_DEPTH LOOP_ADAPTER LOOP_ZERO LOOP_CD_OMEGA LOOP_MODE LORA_FP32 LORA_DECODE_BF16; do
+    if ! grep -q "^${key}=" "$SERVE_CONF"; then
+      printf -v "$key" '%s' ''
+    fi
+  done
   if [ -n "$LOOP_ADAPTER" ]; then
     LOOP_ADAPTER=${LOOP_ADAPTER//\$HOME/$HOME}
     LOOP_ADAPTER=${LOOP_ADAPTER//\$\{HOME\}/$HOME}

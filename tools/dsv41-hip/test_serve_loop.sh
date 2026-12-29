@@ -35,6 +35,19 @@ resolve() {
   ) 2>&1
 }
 
+resolve_legacy() {
+  local rank=$1; shift
+  { grep -vE '^(LOOP_DEPTH|LOOP_ADAPTER|LOOP_ZERO|LOOP_CD_OMEGA|LOOP_MODE|LORA_FP32|LORA_DECODE_BF16)=' "$here/serve.conf"; printf "DEPLOY_DIR='%s'\n" "$tmp/deploy"; printf '%s\n' "$@"; } >"$tmp/serve.conf"
+  (
+    export TF_SERVE_CONF=$tmp/serve.conf
+    source "$here/serve_lib.sh"
+    serve_load "$rank"
+    serve_env
+    printf 'ENV %s\n' "${SERVE_ENV[@]}"
+    exit 0
+  ) 2>&1
+}
+
 check() {
   local name=$1 want=$2 has=$3 hasnt=$4 rank=$5; shift 5
   local out st ok=1
@@ -115,6 +128,12 @@ if [ $? = 0 ] && ! grep -qE 'ENV TF_DS_(LOOP_|LORA_)' <<<"$out"; then
   pass=$((pass + 1)); echo "PASS ambient TF_DS_LORA_DECODE_BF16/LOOP_DEPTH ignored with shipped serve.conf"
 else
   fail=$((fail + 1)); echo "FAIL ambient env leaked"; sed 's/^/    /' <<<"$out" | tail -n 10
+fi
+out=$(LOOP_DEPTH=2 LOOP_MODE=think LORA_FP32=1 LORA_DECODE_BF16=1 resolve_legacy 0)
+if [ $? = 0 ] && ! grep -qE 'ENV TF_DS_(LOOP_|LORA_)' <<<"$out"; then
+  pass=$((pass + 1)); echo "PASS legacy conf omitted keys default empty and ignore ambient env"
+else
+  fail=$((fail + 1)); echo "FAIL legacy conf defaults"; sed 's/^/    /' <<<"$out" | tail -n 10
 fi
 check_files "depth 1 ignores a missing adapter" 0 '' 0 LOOP_DEPTH=1 LOOP_ADAPTER=/does/not/exist
 check_files "depth 2 zero ignores a missing adapter" 0 '' 1 LOOP_DEPTH=2 LOOP_ZERO=1
