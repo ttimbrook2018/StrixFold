@@ -190,7 +190,11 @@ pub const Store = struct {
         const want = want_mode orelse return true;
         const f = s.family.vtable.mode orelse return true;
         const got = f(s.family.ptr, e.saved) orelse return true;
-        return got == want;
+        if (got != want) {
+            note("refused state at {d} tokens: requested {s}, state {s}", .{ e.at, if (want) "loop" else "stock", if (got) "loop" else "stock" });
+            return false;
+        }
+        return true;
     }
 
     /// Whether `e` is a prefix of `prompt` it may resume, with the seal of `prompt`'s pictures (the family not asked).
