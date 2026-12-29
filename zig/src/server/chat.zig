@@ -33,6 +33,8 @@ pub const Input = struct {
     temperature: f64 = 0,
     /// The sampling fields: the request's own (``k in body``), its thinking switches and ``tool_call_required``.
     fields: Value,
+    /// Raw requested effort for loop policy; normalized effort can be null for template rendering.
+    loop_effort: ?[]const u8 = null,
     /// The reply's id as its client gets it, so the server's lines for the request carry the same id.
     id: []const u8 = "",
     /// ``return_token_ids``: the generated ids in the reply's tensorfold block (the Python server's token_ids).
@@ -244,7 +246,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         }
     }
     // the recurrent-depth loop policy (TF_DS_LOOP_MODE): resolved per request from its thinking/effort
-    request.loop_policy = resolveLoopPolicy(thinking, effort);
+    request.loop_policy = resolveLoopPolicy(thinking, input.loop_effort orelse effort);
     if (request.loop_policy == 2 and srv.think_close.len > 0) {
         // think_only loops only while the think block is open: open and close-marker it even with no thinking budget.
         request.think_close = srv.think_close;
