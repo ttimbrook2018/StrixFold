@@ -204,8 +204,10 @@ pub fn checkResident(r: *Receipt, e: *const Env, c: Case) !void {
         const expected = try gpa.alloc(f32, dims.dim * 32);
         defer gpa.free(expected);
         for (0..dims.dim) |row| {
-            @memcpy(expected[row * 32 ..][0..16], wa.a[row * 16 ..][0..16]);
-            @memcpy(expected[row * 32 + 16 ..][0..16], wk.a[row * 16 ..][0..16]);
+            for (0..16) |j| {
+                expected[j * dims.dim + row] = wa.a[row * 16 + j];
+                expected[(16 + j) * dims.dim + row] = wk.a[row * 16 + j];
+            }
         }
         try r.expect(std.mem.eql(u8, got_a, std.mem.sliceAsBytes(expected)), "layer {d} packed lora_a bytes differ", .{li});
     }
