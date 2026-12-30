@@ -14,12 +14,25 @@ serve_load() {
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
   # only the config sets them, never the shell that starts the rank
   unset CARD CARD_PREFILL CARD_LIB CARD_WEIGHTS CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS
+  ROCM_PATH=  # cleared before sourcing so an omitted key never inherits ambient ROCM_PATH
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
   local v
   # in this order: a path may name one expanded before it ($BUNDLE)
   for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT; do eval "$v=\"${!v}\""; done
+  ROCM_PATH_HASH=
+  if [ -n "$ROCM_PATH" ]; then
+    local home_p=$(cd -- "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")
+    ROCM_PATH=${ROCM_PATH//\$HOME/$HOME}
+    ROCM_PATH=${ROCM_PATH//\$\{HOME\}/$HOME}
+    case "$ROCM_PATH" in /*) ;; *) die "ROCM_PATH must be an absolute path (or \$HOME/...): $ROCM_PATH";; esac
+    ROCM_PATH=$(cd -- "$ROCM_PATH" 2>/dev/null && pwd -P) || die "ROCM_PATH does not exist: $ROCM_PATH"
+    [ -d "$ROCM_PATH/lib" ] || die "ROCM_PATH has no lib/: $ROCM_PATH"
+    local rocm_norm=$ROCM_PATH
+    case "$rocm_norm" in "$home_p"|"$home_p"/*) rocm_norm="\$HOME${rocm_norm#"$home_p"}";; esac
+    ROCM_PATH_HASH=$(printf '%s' "$rocm_norm" | sha256sum | cut -c1-16)
+  fi
   PROMPT_DISK_GIB=${PROMPT_DISK_GIB:-0}
   [ -n "${PROMPT_DISK_DIR:-}" ] && eval "PROMPT_DISK_DIR=\"$PROMPT_DISK_DIR\""
   # the image settings serve.conf describes and TEST_FAULT (TF_DS_TEST_FAULT, recovery tests); empty when not set
@@ -383,6 +396,10 @@ serve_env() {
     TF_DS_MODALITIES="$MODALITIES" TF_DS_GRAPHS="$GRAPHS" TF_DS_ARENA_GIB="$ARENA_GIB"
     TF_COLL_STRIPE_MIB="$COLL_STRIPE_MIB" TF_COLL_RTO_MIN_US="$COLL_RTO_MIN_US" TF_COLL_PROGRESS_MS="$COLL_PROGRESS_MS"
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
+  # ROCM_PATH selects an alternate ROCm runtime root on both ranks; hash enters the rank handshake
+  if [ -n "${ROCM_PATH:-}" ]; then
+    SERVE_ENV+=(LD_LIBRARY_PATH="$ROCM_PATH/lib" TF_DS_ROCM_ROOT_HASH="$ROCM_PATH_HASH")
+  fi
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
