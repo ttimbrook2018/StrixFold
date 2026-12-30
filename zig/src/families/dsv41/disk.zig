@@ -185,14 +185,36 @@ pub const Disk = struct {
         d.gpa.destroy(d);
     }
 
+    fn passKey(d: *Disk, loop: bool) Key {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(&d.h0);
+        h.update(if (loop) "loop" else "stock");
+        return h.finalResult();
+    }
+
+    fn noteModeRefusal(d: *Disk, ids: []const u8, spans: []const image_key.KeySpan, loop: bool, k_max: u32) void {
+        if (d.tier.rank != 0 or k_max == 0) return;
+        const hashes = d.gpa.alloc(Key, k_max) catch return;
+        defer d.gpa.free(hashes);
+        chainKeys(passKey(d, !loop), ids, spans, hashes);
+        if (d.tier.peekLongest(hashes, k_max)) |k| {
+            d.tier.line("event=peek result=refused requested={s} other={s} tokens={d}", .{
+                if (loop) "loop" else "stock", if (loop) "stock" else "loop", k * block_tokens,
+            });
+        }
+    }
+
     /// A prompt pass begins on key ids `ids` with pictures `spans` (rank 1: as rank 0 sent them): its blocks' keys.
-    pub fn beginPass(d: *Disk, ids: []const u8, spans: []const image_key.KeySpan) void {
+    pub fn beginPass(d: *Disk, ids: []const u8, spans: []const image_key.KeySpan, loop: bool) void {
         const n = ids.len / 4 / block_tokens;
         d.chain.resize(d.gpa, n) catch {
             d.chain.clearRetainingCapacity();
             return;
         };
-        chainKeys(d.h0, ids, spans, d.chain.items);
+        // Both modes are domain-separated from the untagged key: pre-upgrade states match neither, so nothing resumes.
+        const h0 = passKey(d, loop);
+        chainKeys(h0, ids, spans, d.chain.items);
+        if (n > 0 and d.tier.peekLongest(d.chain.items, @intCast(n)) == null) noteModeRefusal(d, ids, spans, loop, @intCast(n));
         d.passing = true;
         d.streaming = false;
         d.streamed = 0;
@@ -206,16 +228,18 @@ pub const Disk = struct {
         d.tier.endPass();
     }
 
-    /// Longest complete state on disk (in tokens) for `key` with image `spans` (any thread); 0 if none.
-    pub fn peekResume(d: *Disk, key: []const u32, spans: []const image_key.KeySpan, window: usize) u32 {
+    /// Longest complete state on disk (in tokens) for `key` with image `spans` in the requested mode (any thread); 0 if none.
+    pub fn peekResume(d: *Disk, key: []const u32, spans: []const image_key.KeySpan, window: usize, want_mode: ?bool) u32 {
+        const loop = want_mode orelse false;
         if (d.off or key.len <= 1) return 0;
         const k_max: u32 = @intCast(@min(key.len - 1, key.len -| window) / block_tokens);
         if (k_max == 0) return 0;
         const hashes = d.gpa.alloc(Key, k_max) catch return 0;
         defer d.gpa.free(hashes);
-        chainKeys(d.h0, std.mem.sliceAsBytes(key), spans, hashes);
-        const k = d.tier.peekLongest(hashes, k_max) orelse return 0;
-        return k * block_tokens;
+        chainKeys(passKey(d, loop), std.mem.sliceAsBytes(key), spans, hashes);
+        if (d.tier.peekLongest(hashes, k_max)) |k| return k * block_tokens;
+        noteModeRefusal(d, std.mem.sliceAsBytes(key), spans, loop, k_max);
+        return 0;
     }
 
     /// Blocks j0 .. j1 - 1 (1-based) of the extent at `base`, plane by plane, into host memory (gpa): one copy a plane.
@@ -342,4 +366,71 @@ fn abandonPlan(tier: *pd.Tier, p: *const pd.Plan, keys: []const Key, state: bool
 fn note(comptime fmt: []const u8, args: anytype) void {
     if (builtin.is_test) return;
     std.log.warn("sf-disk: " ++ fmt, args);
+}
+
+fn saveBlocksForTest(gpa: std.mem.Allocator, t: *pd.Tier, keys: []const pd.Key, planes: []const u64, slot_bytes: usize) !void {
+    const p = try t.plan(keys, true, false);
+    try std.testing.expect(p.result == .ok);
+    var plan = p;
+    defer plan.deinit(gpa);
+    const block_bytes = pd.sum(planes);
+    for (plan.runs) |r| {
+        const data = try gpa.alloc(u8, r.n * block_bytes);
+        @memset(data, @as(u8, @intCast((r.first + 1) % 251)));
+        try t.submitRun(keys[r.first..][0..r.n], r.first + 1, data);
+    }
+    const slot = try gpa.alloc(u8, slot_bytes);
+    @memset(slot, @as(u8, @intCast(keys.len % 251)));
+    var n: u32 = 0;
+    for (plan.runs) |r| n += r.n;
+    try t.submitState(keys, slot, n);
+    try std.testing.expect(t.flush(10 * std.time.ns_per_s));
+    _ = t.stateOf(keys[keys.len - 1]);
+}
+
+test "peekResume separates modes and treats null as stock" {
+    const gpa = std.testing.allocator;
+    const planes = [_]u64{64};
+    const slot_bytes: usize = 200;
+    var prng: std.Random.DefaultPrng = .init(0);
+    const root = try std.fmt.allocPrint(gpa, "/tmp/peek-mode-test-{d}-{d}", .{ std.c.getpid(), prng.random().int(u64) });
+    defer gpa.free(root);
+    const tier = try pd.Tier.open(gpa, .{ .root = root, .budget = 1 << 30, .floor = 0, .queue = 1 << 20, .rate = 0, .free_override = 1 << 40, .block_tokens = block_tokens }, "peek-mode-test", 0, slot_bytes, &planes);
+    defer tier.close();
+
+    var m: Model = undefined;
+    m.rank = 0;
+    var d: Disk = .{
+        .gpa = gpa,
+        .m = &m,
+        .tier = tier,
+        .settings = .{ .dir = root, .budget = 1 << 30 },
+        .planes = &.{},
+        .plane_bytes = &.{},
+        .h0 = pd.seed("peek-mode-seed"),
+        .scratch = undefined,
+    };
+    d.off = false;
+    defer d.chain.deinit(gpa);
+
+    const key = try gpa.alloc(u32, 3 * block_tokens + 100);
+    defer gpa.free(key);
+    for (key, 0..) |*k, i| k.* = @intCast(i % 100000);
+    const ids = std.mem.sliceAsBytes(key);
+
+    d.beginPass(ids, &.{}, true);
+    const loop_key = d.chain.items[0];
+    try saveBlocksForTest(gpa, tier, &.{loop_key}, &planes, slot_bytes);
+    d.endPass();
+    try std.testing.expectEqual(@as(u32, block_tokens), d.peekResume(key, &.{}, 32, true));
+    try std.testing.expectEqual(@as(u32, 0), d.peekResume(key, &.{}, 32, false));
+    try std.testing.expectEqual(@as(u32, 0), d.peekResume(key, &.{}, 32, null));
+
+    d.beginPass(ids, &.{}, false);
+    const stock_pair = d.chain.items[0..2];
+    try saveBlocksForTest(gpa, tier, stock_pair, &planes, slot_bytes);
+    d.endPass();
+    try std.testing.expectEqual(@as(u32, block_tokens), d.peekResume(key, &.{}, 32, true));
+    try std.testing.expectEqual(@as(u32, 2 * block_tokens), d.peekResume(key, &.{}, 32, false));
+    try std.testing.expectEqual(@as(u32, 2 * block_tokens), d.peekResume(key, &.{}, 32, null));
 }

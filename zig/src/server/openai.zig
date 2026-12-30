@@ -166,6 +166,7 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
     try grammar.refusal(cx, body);
     if (input.tools.len > 0 and try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice"))) try sampling.put(cx.a, "tool_call_required", .{ .bool = true });
     const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);
+    input.loop_effort = fields.requestedEffort(body);
     if (thinking.effort) |e| try sampling.put(cx.a, "reasoning_effort", .{ .string = e });
     if (thinking.enable) |on| try sampling.put(cx.a, "enable_thinking", .{ .bool = on });
     if (try fields.keepThinking(cx, body)) try sampling.put(cx.a, "keep_thinking", .{ .bool = true });

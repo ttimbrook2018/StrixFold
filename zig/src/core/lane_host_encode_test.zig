@@ -166,6 +166,7 @@ test "resumeHint includes disk_resume when in-memory cache is empty (after resta
     defer core.deinit();
     const Disk = struct {
         seen_from: std.atomic.Value(u32) = .init(0),
+        seen_mode: std.atomic.Value(u8) = .init(0),
         fn start(ctx: *anyopaque, _: []const Image, from: u32, _: lanes.stream.Wake) void {
             const d: *@This() = @ptrCast(@alignCast(ctx));
             d.seen_from.store(from, .release);
@@ -174,8 +175,12 @@ test "resumeHint includes disk_resume when in-memory cache is empty (after resta
             return true;
         }
         fn forget(_: *anyopaque, _: []const Image) void {}
-        fn peek(_: *anyopaque, _: []const u32, _: []const api.prompt_cache.KeySpan) u32 {
-            return 2048;
+        fn peek(ctx: *anyopaque, _: []const u32, _: []const api.prompt_cache.KeySpan, want_mode: ?bool) u32 {
+            const d: *@This() = @ptrCast(@alignCast(ctx));
+            const at: u32 = if (want_mode == false) 1024 else 2048;
+            d.seen_from.store(at, .release);
+            d.seen_mode.store(if (want_mode) |loop| @as(u8, @intFromBool(loop)) + 1 else 0, .release);
+            return at;
         }
     };
     var d: Disk = .{};
@@ -192,4 +197,11 @@ test "resumeHint includes disk_resume when in-memory cache is empty (after resta
     try host.engine().submit(1, &pictured, .{ .ctx = &a, .event = Box.event });
     try std.testing.expectEqual(Reason.length, a.wait());
     try std.testing.expectEqual(@as(u32, 2048), d.seen_from.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 2), d.seen_mode.load(.acquire));
+    const stock: Request = .{ .prompt = &prompt, .images = &images, .max_tokens = 4, .loop_policy = 1 };
+    var b: Box = .{ .seq = &seq };
+    try host.engine().submit(2, &stock, .{ .ctx = &b, .event = Box.event });
+    try std.testing.expectEqual(Reason.length, b.wait());
+    try std.testing.expectEqual(@as(u32, 1024), d.seen_from.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 1), d.seen_mode.load(.acquire));
 }

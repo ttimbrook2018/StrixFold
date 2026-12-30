@@ -167,6 +167,7 @@ pub const Spec = struct {
     think_end: i64 = -1,
     think_open: ?bool = null, // null: open when a budget is set (the server's rule)
     loop_guard: bool = false,
+    loop_policy: LoopPolicy = .always,
     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
     reuse: Reuse = .{},
     images: []const Image = &.{}, // in prompt order; the caller's until the stream is released
@@ -182,6 +183,9 @@ pub const Tails = struct {
     rows: u64 = 0, // the tails' rows
     kept: u64 = 0, // rows that landed
 };
+
+/// Recurrent-depth loop policy per request (TF_DS_LOOP_MODE): `always` loops whenever the model has a loop schedule
+pub const LoopPolicy = enum(u8) { always = 0, off = 1, think_only = 2 };
 
 pub const Stream = struct {
     id: []const u8,
@@ -199,6 +203,8 @@ pub const Stream = struct {
     think_end: i64,
     think_open: bool,
     loop_guard: bool,
+    loop_policy: LoopPolicy = .always,
+    ever_looped: bool = false,
     loop_period: ?u32 = null,
     chunks: []const u32,
     reuse: Reuse = .{},
@@ -258,8 +264,9 @@ pub const Stream = struct {
             .think_budget = spec.think_budget,
             .think_close = spec.think_close,
             .think_end = spec.think_end,
-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
+            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0) or (spec.loop_policy == .think_only and spec.think_close.len > 0 and spec.think_end >= 0)),
             .loop_guard = spec.loop_guard,
+            .loop_policy = spec.loop_policy,
             .chunks = spec.chunks,
             .reuse = spec.reuse,
             .images = spec.images,
@@ -268,8 +275,28 @@ pub const Stream = struct {
             .structure = spec.structure,
         };
         if (s.reuse.reply_rows > 0) s.reply_at = s.prompt_len / s.reuse.reply_rows * s.reuse.reply_rows;
+        s.ever_looped = s.wantsLoop();
         try s.context.appendSlice(gpa, spec.prompt);
         return s;
+    }
+
+    /// Whether this stream's rounds run the loop schedule (depth 2) now.
+    pub fn wantsLoop(s: *const Stream) bool {
+        return switch (s.loop_policy) {
+            .always => true,
+            .off => false,
+            .think_only => s.think_open,
+        };
+    }
+
+    /// True once a looped stream (e.g. think_only after </think>) transitions to non-looped decode.
+    pub fn hasMixedLoopMode(s: *const Stream) bool {
+        return s.ever_looped and !s.wantsLoop();
+    }
+
+    /// The loop group a shared round is formed within (1 looped, 0 stock: round.Graphs.Key.mode).
+    pub fn loopGroup(s: *const Stream) u8 {
+        return if (s.wantsLoop()) 1 else 0;
     }
 
     /// The round reached a multiple of reply_rows: the reply hook, in that round only (DeepSeek's rings hold few rows).
@@ -453,6 +480,18 @@ test "loop guard sees a long sentence cycle (29 tokens) and not one past the lon
             try std.testing.expect(s.loop_period == null and s.think_open);
         }
     }
+}
+
+test "think_only opens the think block without a guard or budget and closes at its marker" {
+    const gpa = std.testing.allocator;
+    var s = try Stream.init(gpa, .{ .id = "think", .prompt = &.{1}, .max_new = 64, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .loop_policy = .think_only });
+    defer s.deinit(gpa);
+    try std.testing.expect(s.think_open);
+    try std.testing.expect(s.wantsLoop());
+    _ = try s.commit(gpa, &.{12});
+    try std.testing.expect(s.think_open and s.wantsLoop() and !s.hasMixedLoopMode());
+    _ = try s.commit(gpa, &.{91});
+    try std.testing.expect(!s.think_open and !s.wantsLoop() and s.hasMixedLoopMode());
 }
 
 test "loop guard fires, closes thinking, and latches once" {

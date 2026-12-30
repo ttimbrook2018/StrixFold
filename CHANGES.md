@@ -77,6 +77,7 @@ This covers `main` up to 21 December 2026. Rows without a name are ours. "Off" m
 | `tools/look/`, `docs/LOOK-AT-IMAGE.md` | Pictures described by a small local vision model |
 | `packaging/podman/`, `docs/FEDORA-PODMAN.md`, `docs/VOID-RUNIT.md` | StrixFold in a rootless Podman container |
 | `docs/GETTING-STARTED.md`, `docs/HARDWARE.md`, `docs/BOSGAME-M5.md`, `docs/FRAMEWORK-DESKTOP.md`, `docs/ACEMAGIC-F9A.md`, `docs/AGENTS.md` | Set-up guides, the list of boxes, and running agents |
+| `zig/kernels/hip/dsv41/loop.hip`, `zig/src/families/dsv41/loop_*.zig`, `tools/dsv41-hip/gen_pr{3,7}_*.py` | R5-A recurrent-depth loop (depth 2, LoopCD-Hidden, adaptive `LOOP_MODE=think`) and its HIP kernels, host tests, and fixture generators |
 | `tools/m5-fans/` | A fan curve for the Bosgame M5 |
 | `tools/m5-usb4/` | The Bosgame M5's optional USB4 host-to-host setting: a kernel module (GPL-2.0, its text in `COPYING`), a script and a service |
 | `tools/ms-s1-usb4/` | The same setting for the front USB4 ports of a Minisforum MS-S1 MAX: a script and a service that use the `tools/m5-usb4/` module |
@@ -137,6 +138,7 @@ names the source commit and its author in the message. Thanks to everyone below.
 | bertholomus 33b521d7d | bertholomus | A follower whose GPU failed for good stops at once, so rank 0 stops too (rewritten for HIP) |
 | ashhart 4ded1802d (part) | Jay Leaton | `SCHEMA_PROMPT`: a request's `response_format` schema shown in its prompt as DeepSeek's encoder writes it, "## Response Format" (off by default) |
 | ashhart fec7a61cd (part) | ashhart | `ROUND_INDEX_ROWS`: the ranks split an index selection by rows and gather the ids; written anew here for decode rounds on HIP (off by default) |
+| Kalibrated-Loop `68179767eee7f6a32ffd9c116a86dbd5b761965c` | GaelicThunder (upstream Kalibrated source); Jason Titus (`jasontitus`, R5-A@300 weights/recipe and `sushi` PR #280); Beamsters (`beamivalice`, `sushi` repo carrying PR #280 forward); see verbatim `NOTICE` | R5-A recurrent-depth loop (depth 2, `sushi-dsv41-loop-v1`, shared-expert loop views, LoopCD-Hidden), rewritten for StrixFold's AMD HIP `gfx1151` engine |
 
 Our own changes made while porting: each half of a split prompt chunk passes its own positions to the replay cut
 (needed once the cut uploads positions); and tests for the memo's exactness on DeepSeek-shaped tokenizers.

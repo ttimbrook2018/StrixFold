@@ -33,6 +33,8 @@ pub const Input = struct {
     temperature: f64 = 0,
     /// The sampling fields: the request's own (``k in body``), its thinking switches and ``tool_call_required``.
     fields: Value,
+    /// Raw requested effort for loop policy; normalized effort can be null for template rendering.
+    loop_effort: ?[]const u8 = null,
     /// The reply's id as its client gets it, so the server's lines for the request carry the same id.
     id: []const u8 = "",
     /// ``return_token_ids``: the generated ids in the reply's tensorfold block (the Python server's token_ids).
@@ -245,9 +247,43 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
             request.think_end = srv.think_close_end;
         }
     }
+    // the recurrent-depth loop policy (TF_DS_LOOP_MODE): resolved per request from its thinking/effort
+    request.loop_policy = resolveLoopPolicy(thinking, input.loop_effort orelse effort);
+    if (request.loop_policy == 2 and srv.think_close.len > 0) {
+        // think_only loops only while the think block is open: open and close-marker it even with no thinking budget.
+        request.think_close = srv.think_close;
+        request.think_end = srv.think_close_end;
+        request.think_open = true;
+    }
     // rendered and checked: what the request holds now is charged to the queue cap, which may refuse it (429)
     try queue_cap.charge(cx);
     return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .effort = effort, .sampled = sampling != null, .drafts = drafts, .stops = stops_opt, .preparing = preparing };
+}
+
+fn isHighEffort(effort: ?[]const u8) bool {
+    const e = effort orelse return false;
+    return std.mem.eql(u8, e, "high") or std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max");
+}
+
+fn isLowEffort(effort: ?[]const u8) bool {
+    const e = effort orelse return false;
+    return std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "medium");
+}
+
+/// The per-request loop policy (stream.LoopPolicy: 0 always, 1 off, 2 think_only).
+fn resolveLoopPolicy(thinking: bool, effort: ?[]const u8) u8 {
+    const raw = std.c.getenv("TF_DS_LOOP_MODE") orelse return 0;
+    return resolveLoopPolicyFor(std.mem.span(raw), thinking, effort);
+}
+
+fn resolveLoopPolicyFor(mode: []const u8, thinking: bool, effort: ?[]const u8) u8 {
+    if (mode.len == 0 or std.ascii.eqlIgnoreCase(mode, "always")) return 0;
+    if (std.ascii.eqlIgnoreCase(mode, "off")) return 1;
+    if (std.ascii.eqlIgnoreCase(mode, "auto")) return if (!thinking or isLowEffort(effort)) 1 else 0;
+    if (std.ascii.eqlIgnoreCase(mode, "effort")) return if (thinking and isHighEffort(effort)) 0 else 1;
+    if (std.ascii.eqlIgnoreCase(mode, "think")) return if (!thinking or isLowEffort(effort)) 1 else 2;
+    if (std.ascii.eqlIgnoreCase(mode, "effort_think")) return if (thinking and isHighEffort(effort)) 2 else 1;
+    return 1; // unknown non-empty policy: fail-closed (off)
 }
 
 /// A refusal made in the scratch arena, copied into the request's before that arena goes.
@@ -726,4 +762,12 @@ pub fn tokenSha(tokens: []const u32) [12]u8 {
     const hex = std.fmt.bytesToHex(d[0..6].*, .lower);
     @memcpy(&out, &hex);
     return out;
+}
+
+test "resolveLoopPolicyFor matches modes case-insensitively" {
+    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicyFor("Think", true, "high"));
+    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicyFor("Think", false, null));
+    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicyFor("OFF", true, "high"));
+    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicyFor("Effort_Think", true, "high"));
+    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicyFor("Effort_Think", true, "low"));
 }

@@ -67,6 +67,8 @@ pub const Request = struct {
     think_budget: u32 = 0,
     think_close: []const u32 = &.{},
     think_end: ?u32 = null,
+    /// The think block starts open (null: the lanes' rule from the budget, close marker and loop guard).
+    think_open: ?bool = null,
     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
     tools_json: []const u8 = "",
     /// Set only when ``Info`` says the engine enforces it.
@@ -74,6 +76,8 @@ pub const Request = struct {
     structure: ?Structure = null,
     /// Stop a short exact cycle while the think block is open.
     loop_guard: bool = false,
+    /// The recurrent-depth loop policy (stream.LoopPolicy: 0 always, 1 off, 2 think_only).
+    loop_policy: u8 = 0,
 };
 
 pub const Reason = enum { stop, length, cancelled, failed };

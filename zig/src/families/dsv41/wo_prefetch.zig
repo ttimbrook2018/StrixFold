@@ -11,16 +11,16 @@ fn hcFnBytes(c: anytype) u64 {
 }
 
 /// wo_b prefetch ranges: ffn mix, router, and shared expert (Layer.shared w1/w3/w2 when present, else grouped).
-pub fn ranges(lay: weights.Layer, c: anytype) [5][2]u64 {
+pub fn ranges(lay: weights.Layer, c: anytype, gate: ?[2]u64, up: ?[2]u64, down: ?[2]u64) [5][2]u64 {
     const shared_gate = if (lay.shared) |sf| linearBytes(sf.w1) else lay.experts.shared_gate;
     const shared_up = if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
     const shared_down = if (lay.shared) |sf| linearBytes(sf.w2) else lay.experts.shared_down;
     return .{
         .{ lay.hc_ffn[0], hcFnBytes(c) },
         .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 },
-        shared_gate,
-        shared_up,
-        shared_down,
+        gate orelse shared_gate,
+        up orelse shared_up,
+        down orelse shared_down,
     };
 }
 
@@ -36,7 +36,7 @@ test "the wo_b prefetch reads a shared-alone layer's own w1/w3/w2, and the group
     lay.experts.shared_gate = .{ 0x3000, 0x100 };
     lay.experts.shared_up = .{ 0x3100, 0x100 };
     lay.experts.shared_down = .{ 0x3200, 0x100 };
-    const r = ranges(lay, c);
+    const r = ranges(lay, c, null, null, null);
     try std.testing.expectEqualSlices(u64, &r[0], &.{ 0x1000, 24 * 4 * 128 * 4 });
     try std.testing.expectEqualSlices(u64, &r[1], &.{ 0x2000, 8 * 128 * 2 });
     try std.testing.expectEqualSlices(u64, &r[2], &.{ 0x3000, 0x100 });
@@ -47,8 +47,12 @@ test "the wo_b prefetch reads a shared-alone layer's own w1/w3/w2, and the group
     lay.experts.shared_up = .{ 0, 0 };
     lay.experts.shared_down = .{ 0, 0 };
     lay.shared = .{ .w1 = exl3_w1, .w3 = exl3_w3, .w2 = dense_w2 };
-    const r2 = ranges(lay, c);
+    const r2 = ranges(lay, c, null, null, null);
     try std.testing.expectEqualSlices(u64, &r2[2], &.{ 0x4100, 128 * 64 * 6 / 16 });
     try std.testing.expectEqualSlices(u64, &r2[3], &.{ 0x4200, 128 * 64 * 4 / 16 });
     try std.testing.expectEqualSlices(u64, &r2[4], &.{ 0x4300, 64 * 128 * 2 });
+    const r3 = ranges(lay, c, .{ 0x5000, 0x100 }, .{ 0x5100, 0x100 }, .{ 0x5200, 0x100 });
+    try std.testing.expectEqualSlices(u64, &r3[2], &.{ 0x5000, 0x100 });
+    try std.testing.expectEqualSlices(u64, &r3[3], &.{ 0x5100, 0x100 });
+    try std.testing.expectEqualSlices(u64, &r3[4], &.{ 0x5200, 0x100 });
 }
