@@ -6,6 +6,7 @@ const auth = @import("auth.zig");
 const cli = @import("cli.zig");
 const log = @import("log.zig");
 const log_time = @import("log_time.zig");
+const leave = @import("leave.zig");
 const live = @import("live.zig");
 const listener_mod = @import("listener.zig");
 const model_text = @import("model_text.zig");
@@ -70,6 +71,8 @@ pub const Setup = struct {
     sampling: ?json.Value = null,
     environ: ?*const std.process.Environ.Map = null,
     started: i96 = 0,
+    /// Whether libc exit handlers are forbidden even when replies remain open (Opened.raw_exit).
+    raw_exit: bool = false,
     /// Called once the socket listens, with its port (tests read it).
     on_listen: ?*const fn (port: u16) void = null,
 };
@@ -177,8 +180,31 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     if (drawing) ticker.finish();
     var waited: u32 = 0;
     while (srv.open_connections.load(.acquire) > 0 and waited < 40) : (waited += 1) std.Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
-    if (srv.open_connections.load(.acquire) > 0) std.process.exit(0); // replies still open: end without freeing what they read
+    if (srv.open_connections.load(.acquire) > 0) {
+        // Replies still open: end without freeing what they read; raw-exit engines also skip libc fini.
+        finishOpenConnections(s, 0);
+    }
     return 0;
+}
+
+/// Exits when replies remain open after the drain window, honoring `s.raw_exit`.
+pub fn finishOpenConnections(s: Setup, code: u8) noreturn {
+    leave.exitWithOpenConnections(code, s.raw_exit);
+}
+
+fn serveRawOpenExit() noreturn {
+    const s: Setup = .{ .engine = undefined, .text = undefined, .served = "", .raw_exit = true };
+    finishOpenConnections(s, 3);
+}
+
+fn serveLibcOpenExit() noreturn {
+    const s: Setup = .{ .engine = undefined, .text = undefined, .served = "", .raw_exit = false };
+    finishOpenConnections(s, 3);
+}
+
+test "serve Setup.raw_exit routes open-connection exit to raw vs libc exit" {
+    try std.testing.expectEqual(@as(?u8, 3), try leave.statusUnderHeldFini(serveRawOpenExit, 5000));
+    try std.testing.expectEqual(@as(?u8, null), try leave.statusUnderHeldFini(serveLibcOpenExit, 300));
 }
 
 /// ``--host`` as an address: an IP literal, else a name the resolver knows (localhost first).
