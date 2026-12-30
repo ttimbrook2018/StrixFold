@@ -412,11 +412,15 @@ pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
     for (kit.entries, 0..) |*e, i| {
         if (std.mem.eql(u8, e.k.id, "exl3.unpack")) {
             k.unpack[try specValue(e, "k2", 16)][try specValue(e, "cb", 2)] = try bindAt(kit, i, "exl3.unpack", params.Exl3Unpack);
-        } else if (std.mem.eql(u8, e.k.id, "exl3.gemm")) {
+        } else if (std.mem.eql(u8, e.k.id, "exl3.gemm") or std.mem.eql(u8, e.k.id, "exl3.shared_gemm")) {
             if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
             const bm = try specValue(e, "bm", 256);
             if (bm != 128 and bm != 256) return error.KitManifest;
-            k.gemm[try specValue(e, "k2", 16)][if (bm == 256) 1 else 0] = try bindAt(kit, i, "exl3.gemm", params.Exl3Gemm);
+            const slot: usize = if (bm == 256) 1 else 0;
+            const k2 = try specValue(e, "k2", 16);
+            if (std.mem.eql(u8, e.k.id, "exl3.shared_gemm")) {
+                k.shared_gemm[k2][slot] = try bindAt(kit, i, "exl3.shared_gemm", params.Exl3Gemm);
+            } else k.gemm[k2][slot] = try bindAt(kit, i, "exl3.gemm", params.Exl3Gemm);
         } else if (std.mem.eql(u8, e.k.id, "exl3.gemm_batch")) {
             if (!gemm_batch) continue;
             if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
@@ -688,6 +692,28 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .{ pf.rot_in_batch.?, p.Exl3RotInBatch },
         .{ pf.gemm_batch[6][1].?, p.Exl3GemmBatch },
     });
+    // k4/k6 shared_gemm: matmulShared uses shared_gemm while stock matmul/gemm ignore shared_gemm.
+    const lin4: @import("weights.zig").Linear = .{ .words = 0x10000, .suh = 0x20000, .svh = 0x30000, .k = 5120, .n = 1536, .k2 = 4 };
+    pf.shared_gemm[4] = .{ fake(&n), fake(&n) };
+    pf.shared_gemm[6] = .{ fake(&n), fake(&n) };
+    try expectPacked(exl3_prefill.matmulShared(&pf, t, .{ .xh = 0x3000, .w = 0, .h = 0 }, lin4, 0x1000, .bf16, 5120, 0x5000, .bf16, 1536, 640), .{
+        .{ pf.rot_in, p.Exl3RotIn },
+        .{ pf.shared_gemm[4][0].?, p.Exl3Gemm },
+    });
+    try expectPacked(exl3_prefill.matmulShared(&pf, t, .{ .xh = 0x3000, .w = 0, .h = 0 }, lin4, 0x1000, .bf16, 5120, 0x5000, .bf16, 1536, 2048), .{
+        .{ pf.rot_in, p.Exl3RotIn },
+        .{ pf.shared_gemm[4][1].?, p.Exl3Gemm },
+    });
+    try expectPacked(exl3_prefill.matmulShared(&pf, t, .{ .xh = 0x3000, .w = 0, .h = 0 }, lin, 0x1000, .bf16, 5120, 0x5000, .bf16, 1536, 640), .{
+        .{ pf.rot_in, p.Exl3RotIn },
+        .{ pf.shared_gemm[6][0].?, p.Exl3Gemm },
+    });
+    try expectPacked(exl3_prefill.matmulShared(&pf, t, .{ .xh = 0x3000, .w = 0, .h = 0 }, lin, 0x1000, .bf16, 5120, 0x5000, .bf16, 1536, 2048), .{
+        .{ pf.rot_in, p.Exl3RotIn },
+        .{ pf.shared_gemm[6][1].?, p.Exl3Gemm },
+    });
+    // Stock gemm refuses k2=4 when only shared_gemm is populated (stock matmul never switches to shared_gemm).
+    try std.testing.expectError(error.MissingKernel, exl3_prefill.gemm(&pf, s, lin4, 0x2000, 0x5000, .bf16, 1536, 640));
     try std.testing.expectEqual(@as(usize, 1), exl3_prefill.gemmTile(16384, 2048));
     // under 120 programs: the 256-row tile where it covers the rows 128-row tiles do (from 512 rows)
     try std.testing.expectEqual(@as(usize, 1), exl3_prefill.gemmTile(1280, 1024));
