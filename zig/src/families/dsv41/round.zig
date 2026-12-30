@@ -31,6 +31,7 @@ const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
 const coll = @import("coll.zig");
 const sampling = @import("sampling.zig");
+const wo_prefetch = @import("wo_prefetch.zig");
 
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
@@ -1036,8 +1037,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
-    // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2, true);
+    // the prefetch behind wo_b (8 MiB): ffn mix, router, and shared expert (Layer.shared or grouped trellises)
+    const ranges = wo_prefetch.ranges(lay, c);
+    try rd.prefetch(e, &ranges, prefetch_budget / 2, true);
 }
 
 /// TF_DS_DENSE_FUSE=check: the one launch, then the two, each on poisoned wo_b inputs; both runs' rows kept to compare.
@@ -2371,4 +2373,8 @@ test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernel
             try std.testing.expect(ops[2][ns[2] - 1].col and ops[2][ns[2] - 1].rows == rows);
         }
     };
+}
+
+test {
+    _ = @import("wo_prefetch.zig");
 }
