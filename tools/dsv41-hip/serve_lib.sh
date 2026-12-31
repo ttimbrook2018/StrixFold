@@ -216,7 +216,10 @@ serve_card_load() {
     case ${PREFILL_CHUNK_ROWS:-} in ""|2048) ;; *) die "CARD_PREFILL=1 takes PREFILL_CHUNK_ROWS=2048 (or empty), not $PREFILL_CHUNK_ROWS";; esac
   fi
   [ "$CARD" = 1 ] || return 0
-  [ "${LOOP_DEPTH:-1}" = 1 ] || die "CARD=1 cannot run with LOOP_DEPTH=2; use CARD=0 for the loop path"
+  # EXPERIMENTAL(card-loop-m0): the step-indexed schedule (M0c) runs the combination on the
+  # experimental engine; the production branch (card-5060ti) keeps the refusal. M5 lifts this
+  # behind the capability check (card.has_loop_weights + adapter digest).
+  if [ "${LOOP_DEPTH:-1}" != 1 ]; then echo "EXPERIMENTAL(card-loop-m0): CARD=1 with LOOP_DEPTH=${LOOP_DEPTH:-1} (guard bypassed)" >&2; fi
   local v
   [ "$WORLD" = 2 ] || die "CARD=1 runs on the TP2 pair (WORLD=2), not WORLD=$WORLD"
   # the shared memory's sizes (card/slab.zig max_rows, card/api.zig max_streams)
