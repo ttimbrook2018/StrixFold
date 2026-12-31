@@ -55,7 +55,7 @@ pub const Sched = struct {
     /// The last round's streams before the last post, a group (a test reads them).
     last: [slab.max_groups]u64 = @splat(0),
     /// Where queue is, for the message of a refused or failed launch.
-    where: struct { kernel: Kernel = .poll, layer: usize = 0, group: usize = 0 } = .{},
+    where: struct { kernel: Kernel = .poll, step: usize = 0, layer: usize = 0, group: usize = 0 } = .{},
 
     pub const Error = cuda.Error || error{ CardRefused, BadRound };
 
@@ -96,16 +96,19 @@ pub const Sched = struct {
             try s.go(.embed_init, k, .{ .x = glue.hcRowGrid(e.rows) }, glue.mix_block, 0, .{e});
             cur[k] = a.h[1];
         }
-        for (0..layers) |l| for (0..n) |k| {
-            s.where = .{ .layer = l, .group = k };
-            // before the wait for the last layer's sum: the projection reads nothing of the round
+        const loop = d.loop != 0;
+        const steps: usize = if (loop) slab.max_steps else layers;
+        for (0..steps) |si| for (0..n) |k| {
+            const l = slab.stepLayer(si, loop);
+            s.where = .{ .step = si, .layer = l, .group = k };
+            // before the wait for the last step's sum: the projection reads nothing of the round
             if (d.engram != 0 and s.w.layers[l].eng.T != 0) try s.engramRows(d, k, l);
-            if (l > 0) try s.poll(k, glue.pollSum(s.place(d, k), l - 1, s.grp[k].G));
-            try s.layer(d, k, l, &cur[k]);
+            if (si > 0) try s.poll(k, glue.pollSum(s.place(d, k), si - 1, s.grp[k].G));
+            try s.layer(d, k, l, slab.stepPass(si, loop), loop and l == slab.pass_core0, &cur[k]);
         };
         for (0..n) |k| {
-            s.where = .{ .layer = layers, .group = k };
-            try s.poll(k, glue.pollSum(s.place(d, k), layers - 1, s.grp[k].G));
+            s.where = .{ .step = steps, .layer = layers, .group = k };
+            try s.poll(k, glue.pollSum(s.place(d, k), steps - 1, s.grp[k].G));
             s.last[k] = cur[k];
             try s.headLaunches(d, k, cur[k], head);
             const g = &s.streams[k];
@@ -237,7 +240,7 @@ pub const Sched = struct {
         try s.linears(k, R, &.{.{ .w = w, .xh = a.xeg, .ldx = slab.engram_k, .y = a.yeg, .ldy = 5 * D, .dt = .bf16 }});
     }
 
-    fn layer(s: *Sched, d: *const Desc, k: usize, l: usize, cur: *u64) Error!void {
+    fn layer(s: *Sched, d: *const Desc, k: usize, l: usize, pass: u8, turn: bool, cur: *u64) Error!void {
         const w = &s.w.layers[l];
         const a = &s.grp[k];
         const g = &s.streams[k];
@@ -249,6 +252,18 @@ pub const Sched = struct {
         const sin = s.st.sin[@intFromBool(pool != null)];
         const source = pool != null and slab.pool_layers[pool.?] == l;
         const two = d.groups > 1;
+        // the loop's ring: pass 0 the window ring, pass 1 the pass-1 ring (the core only)
+        const ring = if (pass == 1) s.st.pass_ring[l - slab.pass_core0] else s.st.ring[l];
+        // the loop turn: stash (pass 0) or restore (pass 1) the group's residual at the core's entry
+        if (turn) {
+            const bytes: u64 = @as(u64, d.count[k]) * D * 2;
+            const st = s.streams[k];
+            if (pass == 0) {
+                try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(s.st.anchor[k], cur.*, bytes, st.handle), "cuMemcpyDtoDAsync");
+            } else {
+                try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(cur.*, s.st.anchor[k], bytes, st.handle), "cuMemcpyDtoDAsync");
+            }
+        }
 
         // the attention site: the pending post, collapse, norm, rotations and the next coefficients
         var post = l > 0;
@@ -305,7 +320,7 @@ pub const Sched = struct {
         const all = index and l != cand_source and keys <= glue.index_k;
         const query = index and !all;
         {
-            var n: glue.QKvNormArgs = .{ .x = a.qa, .w = w.qn, .out = a.qr, .s0 = w.wqb.suh, .h0 = a.xq, .y = a.ykv, .wk = w.kvn, .cos = cos, .sin = sin, .pos = a.gl("pos"), .ring = s.st.ring[l], .slots = a.gl("wslot"), .xs = 1280, .rows = R, .eps = eps };
+            var n: glue.QKvNormArgs = .{ .x = a.qa, .w = w.qn, .out = a.qr, .s0 = w.wqb.suh, .h0 = a.xq, .y = a.ykv, .wk = w.kvn, .cos = cos, .sin = sin, .pos = a.gl("pos"), .ring = ring, .slots = a.gl("wslot"), .xs = 1280, .rows = R, .eps = eps };
             if (query) {
                 n.s1 = w.iwqb.suh;
                 n.h1 = a.xiq;
@@ -344,7 +359,7 @@ pub const Sched = struct {
             try s.choose(k, R, l, ratio, keys, cos, sin);
         }
         {
-            var t: glue.AttnArgs = .{ .q = a.q, .ring = s.st.ring[l], .pos = a.gl("pos"), .rbase = a.gl("rbase"), .sink = w.sink, .scores = a.sc, .out = a.o, .cos = cos, .sin = sin, .suh = w.woa_suh, .xh = a.xo, .rows = R, .heads = heads, .ring_size = slab.ring_rows, .gh = 8, .flags = 1, .scale = 0.04419417382415922 };
+            var t: glue.AttnArgs = .{ .q = a.q, .ring = ring, .pos = a.gl("pos"), .rbase = a.gl("rbase"), .sink = w.sink, .scores = a.sc, .out = a.o, .cos = cos, .sin = sin, .suh = w.woa_suh, .xh = a.xo, .rows = R, .heads = heads, .ring_size = slab.ring_rows, .gh = 8, .flags = 1, .scale = 0.04419417382415922 };
             if (pool) |p| {
                 t.codes = s.st.planes[p][0];
                 t.scales = s.st.planes[p][1];

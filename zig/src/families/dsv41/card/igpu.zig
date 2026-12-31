@@ -46,9 +46,12 @@ pub fn queue(k: *const Kernels, hip: u64, e: *const prompt.Engine, rd: *round.Ro
     var xsd = ch.xsd;
     xsd.slots = slab.slots;
     xsd.split_rows = e.experts_split.layers;
-    for (e.w.layers[0..slab.layers], 0..) |lay, l| for (0..d.groups) |g| {
+    const loop = d.loop != 0;
+    const steps: usize = if (loop) slab.max_steps else slab.layers;
+    for (0..steps) |si| for (0..d.groups) |g| {
         const n = d.group(g).n;
-        const at: struct { u32, u32 } = .{ @intCast(g), @intCast(l) };
+        const lay = e.w.layers[slab.stepLayer(si, loop)];
+        const at: struct { u32, u32 } = .{ @intCast(g), @intCast(si) };
         try launch(e, k.take, n, params.Take{ .slab = hip, .group = at[0], .step = at[1], .x = rd.x, .pick = rd.pick, .wts = rd.mw });
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, n, c.swiglu_limit);
         try launch(e, if (e.comm.rank == 0) k.give else k.give1, n, params.Give{ .slab = hip, .group = at[0], .step = at[1], .own = rd.pm });

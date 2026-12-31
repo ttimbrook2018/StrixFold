@@ -475,6 +475,8 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
 /// The places of rings, raw stores and pools in one allocation.
 const Plan = struct {
     ring: [slab.layers]usize = undefined,
+    pass_ring: [slab.pass_layers]usize = undefined,
+    anchor: [slab.max_groups]usize = undefined,
     raws: [6]usize = undefined,
     planes: [4][4]usize = undefined,
 
@@ -488,6 +490,8 @@ const Plan = struct {
             }
         }.f;
         for (&p.ring) |*x| x.* = take(&at, streams * slab.ring_bytes);
+        for (&p.pass_ring) |*x| x.* = take(&at, streams * slab.pass_ring_bytes);
+        for (&p.anchor) |*x| x.* = take(&at, slab.max_rows * slab.hidden * 2);
         for (&p.raws) |*x| x.* = take(&at, streams * slab.raw_bytes);
         for (&p.planes, slab.pool_ratio) |*l, ratio| for (l, slab.plane_row) |*x, row| {
             x.* = take(&at, pool / ratio * row);
@@ -498,6 +502,8 @@ const Plan = struct {
     fn state(p: *const Plan, base: u64) sched.State {
         var s: sched.State = undefined;
         for (&s.ring, p.ring) |*x, at| x.* = base + at;
+        for (&s.pass_ring, p.pass_ring) |*x, at| x.* = base + at;
+        for (&s.anchor, p.anchor) |*x, at| x.* = base + at;
         for (&s.raws, p.raws) |*x, at| x.* = base + at;
         for (&s.planes, p.planes) |*l, from| for (l, from) |*x, at| {
             x.* = base + at;

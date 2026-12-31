@@ -163,7 +163,7 @@ pub const Side = struct {
 // CONTRACT: both ranks' `rows` come from the one control message of the round, so nothing compares their descriptors.
 
 /// The round's descriptor from Model.verify's rows, on both ranks, in their order: window after window, by position.
-pub fn describe(epoch: u32, rows: round.Rows, head: round.HeadMode, context_cap: usize, taps: bool) error{ BadRound, CheckModeWithCard }!Desc {
+pub fn describe(epoch: u32, rows: round.Rows, head: round.HeadMode, context_cap: usize, taps: bool, loop_on: bool) error{ BadRound, CheckModeWithCard }!Desc {
     const n = rows.ids.len;
     if (n == 0 or n > slab.max_rows or rows.pos.len != n) return error.BadRound;
     const out: slab.HeadOut = switch (head) {
@@ -183,6 +183,8 @@ pub fn describe(epoch: u32, rows: round.Rows, head: round.HeadMode, context_cap:
         .head = @backingInt(out),
         .want = if (out == .candidates) rows.want else 0,
         .taps = @intFromBool(taps),
+        .loop = @intFromBool(loop_on),
+        .steps = if (loop_on) slab.max_steps else slab.layers,
         .streams = @intCast(if (rows.windows) |w| w.len else 1),
         .bucket = 0,
     };
@@ -268,6 +270,7 @@ pub const rounds = struct {
         context_cap: usize,
         eh: ?*prompt.EngramHost = null,
         taps: bool = true,
+        loop_on: bool = false,
     };
 
     /// Rank 0: describe, beforeRound, embeddings, publish, Link.begin, Card.queueRound, igpu.queue. Does not wait.
@@ -308,16 +311,16 @@ pub fn same(comptime Impl: type, comptime Api: type) void {
 test "a round of two streams: rows in order, the second cut by the groups' boundary, the deepest row's bucket" {
     const wins = [_]round.Window{ .{ .row = 0, .n = 2, .seq = &.{} }, .{ .row = 2, .n = 3, .seq = &.{} } };
     const rows: round.Rows = .{ .ids = &.{ 7, 8, 9, 10, 11 }, .pos = &.{ 100, 101, 5000, 5001, 5002 }, .slots = &.{ 3, 3, 0, 0, 0 }, .bases = &.{ 8192, 8192, 0, 0, 0 }, .ends = &.{ 10240, 10240, 8192, 8192, 8192 }, .windows = &wins, .want = 24 };
-    const d = try describe(9, rows, .candidates, 1 << 20, true);
+    const d = try describe(9, rows, .candidates, 1 << 20, true, false);
     try std.testing.expect(d.epoch == 9 and d.rows == 5 and d.groups == 2 and d.streams == 2 and d.want == 24 and d.bucket == round.bucketFor(5003, 1 << 20));
     // A: 3 rows, the second stream's first position in it; B: its later ones
     try std.testing.expectEqual(slab.Range{ .start = 3, .n = 2 }, d.group(1));
     try std.testing.expect(d.pos[2] == 5000 and d.pos[3] == 5001 and d.slot[0] == 3 and d.base[1] == 8192 and d.end[4] == 8192 and d.id[4] == 11);
-    try std.testing.expectEqual(@as(u32, 0), (try describe(1, rows, .argmax, 1 << 20, false)).want);
-    try std.testing.expectError(error.CheckModeWithCard, describe(1, rows, .check, 1 << 20, true));
-    try std.testing.expectError(error.BadRound, describe(1, .{ .ids = &.{}, .pos = &.{} }, .full, 1 << 20, true));
+    try std.testing.expectEqual(@as(u32, 0), (try describe(1, rows, .argmax, 1 << 20, false, false)).want);
+    try std.testing.expectError(error.CheckModeWithCard, describe(1, rows, .check, 1 << 20, true, false));
+    try std.testing.expectError(error.BadRound, describe(1, .{ .ids = &.{}, .pos = &.{} }, .full, 1 << 20, true, false));
     const wide: [17]i64 = @splat(1);
-    try std.testing.expectError(error.BadRound, describe(1, .{ .ids = &wide, .pos = &wide }, .full, 1 << 20, true));
+    try std.testing.expectError(error.BadRound, describe(1, .{ .ids = &wide, .pos = &wide }, .full, 1 << 20, true, false));
 }
 
 test "the slab's shapes are the engine's" {

@@ -211,7 +211,7 @@ pub const Message = struct {
 
 /// Rank 0's i-th message of a round: x of A0, B0, A1, .. B51, then the taps of A and of B; null: no more.
 pub fn toRank1(d: *const Desc, i: usize) ?Message {
-    const n = max_steps * d.groups;
+    const n = d.steps * d.groups;
     if (i >= n) {
         const g = i - n;
         if (d.taps == 0 or g >= d.groups) return null;
@@ -241,7 +241,7 @@ pub fn toRank0(d: *const Desc, i: usize) ?Message {
         if (i == at) return engramRows(d, j);
         if (i > at) k -= 1;
     };
-    if (k >= max_steps * d.groups) return null;
+    if (k >= d.steps * d.groups) return null;
     return part1(d, k % d.groups, k / d.groups);
 }
 
@@ -264,11 +264,22 @@ pub const raw_rows = 64;
 pub const ring_bytes = ring_rows * head_dim * 2;
 pub const raw_bytes = raw_rows * head_dim * 4;
 /// The loop schedule's pass-1 rings: the core layers (24..35), each a window ring, per slot.
-/// (M0c extends image_bytes and state_step for them; M0a only fixes the sizes.)
+/// (M0c: allocated and used by the turn/pass 1; the snapshot image is M5's design.)
 pub const pass_layers = 12;
 pub const pass_ring_bytes = ring_bytes;
 /// A slot image in Model.snapCopy's order: 40 rings, then raw kv and raw score of layers 2, 8 and 14.
 pub const image_bytes = layers * ring_bytes + 3 * 2 * raw_bytes;
+/// The loop schedule's core start (the pass-1 rings and the turn key off it).
+pub const pass_core0 = 24;
+/// The loop schedule's step -> layer map: steps 0..35 run layer = step (pass 0); 36..47 run
+/// layer = step - 12 (the core 24..35 again, pass 1); 48..51 run layer = step - 12 (coda 36..39).
+pub fn stepLayer(si: usize, loop: bool) usize {
+    return if (loop and si >= 36) si - 12 else si;
+}
+/// The loop schedule's pass: 1 for the core's second pass (steps 36..47), else 0.
+pub fn stepPass(si: usize, loop: bool) u8 {
+    return if (loop and si >= 36 and si < 48) 1 else 0;
+}
 /// The layers with a compressed pool (config kv_source_layer_ids) and their ratios.
 pub const pool_layers = [_]u8{ 2, 8, 14, 20 };
 pub const pool_ratio = [_]u8{ 2, 2, 2, 1 };

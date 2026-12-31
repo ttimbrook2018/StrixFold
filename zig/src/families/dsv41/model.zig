@@ -557,7 +557,10 @@ pub const Model = struct {
         m.card = null;
         m.card_fill = null;
         m.card_set = try card_rounds.settings(o.port);
-        if (m.card_set != null and loop_mode != .stock) return error.CardLoopUnsupported;
+        // EXPERIMENTAL(card-loop-m0): M0c tests the combination on the experimental engine; the
+        // guard lift behind the capability check (card.has_loop_weights + digest) is M5. The
+        // production branch (card-5060ti) keeps the refusal.
+        if (m.card_set != null and loop_mode != .stock) std.log.warn("dsv41: EXPERIMENTAL(card-loop-m0): card with loop mode {s}", .{@tagName(loop_mode)});
         try card_rounds.conflicts(m, &o);
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
@@ -2343,7 +2346,8 @@ pub const Model = struct {
     }
 
     pub fn verifyLoop(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode, loop_on: bool) !void {
-        if (loop_on and m.loop_resident != null and m.card != null) return error.CardLoopUnsupported;
+        // EXPERIMENTAL(card-loop-m0): M0c tests the combination; M5 lifts this behind the capability check.
+        // if (loop_on and m.loop_resident != null and m.card != null) return error.CardLoopUnsupported;
         return m.verifyRound(rows, absorb, read, head, loop_on) catch |err| if (m.card) |x| x.verifyFailed(m, err) else err;
     }
 
@@ -2365,7 +2369,7 @@ pub const Model = struct {
         const t0 = m.now();
         const lp = if (loop_on) (if (m.loop_resident) |*r| r else null) else null;
         if (m.card) |x| {
-            try x.queue(m, rows);
+            try x.queue(m, rows, loop_on);
         } else {
             try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, lp, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         }

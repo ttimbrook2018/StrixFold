@@ -107,7 +107,7 @@ fn prepare(s: *Side, in: *const In) !slab.Desc {
     }
     if (at != rows.ids.len) return error.BadRound;
     for (rows.ids) |id| if (id < 0 or id >= slab.vocab) return error.BadRound;
-    const d = try api.describe(s.epoch +% 1, rows, in.head, in.context_cap, in.taps);
+    const d = try api.describe(s.epoch +% 1, rows, in.head, in.context_cap, in.taps, in.loop_on);
     try state.beforeRound(s, in.e, in.cs, in.rings, &d);
     return d;
 }
@@ -410,14 +410,14 @@ pub const Join = struct {
         j.side.embed = @alignCast(std.mem.bytesAsSlice(u16, j.map[skip..]));
     }
 
-    fn inputs(j: *Join, m: *Model, rows: round.Rows) In {
-        return .{ .e = &m.eng, .rd = &m.rd, .ch = &m.ch, .cs = &m.caches, .rings = m.rings, .rows = rows, .head = m.rd.head, .context_cap = m.context_cap, .eh = if (j.side.rank == 1) &j.eh else null, .taps = m.dr != null };
+    fn inputs(j: *Join, m: *Model, rows: round.Rows, loop_on: bool) In {
+        return .{ .e = &m.eng, .rd = &m.rd, .ch = &m.ch, .cs = &m.caches, .rings = m.rings, .rows = rows, .head = m.rd.head, .context_cap = m.context_cap, .eh = if (j.side.rank == 1) &j.eh else null, .taps = m.dr != null, .loop_on = loop_on };
     }
 
     /// In round.forward's place: the round queued.
-    pub fn queue(j: *Join, m: *Model, rows: round.Rows) !void {
+    pub fn queue(j: *Join, m: *Model, rows: round.Rows, loop_on: bool) !void {
         j.published = false;
-        const in = j.inputs(m, rows);
+        const in = j.inputs(m, rows, loop_on);
         (if (j.side.rank == 0) forward(&j.side, &in) else follow(&j.side, &in)) catch |err| {
             // closing the queue waits for its reads: a rank whose reads never end leaves without it
             if (j.aio) |a| j.side.hung = j.side.hung or !a.drain(j.waitNs());
@@ -453,7 +453,7 @@ pub const Join = struct {
     /// In Model.fullHeadGather's place, on rank 0. A safeguard: the card's own check ends a round with a NaN first.
     pub fn logits(j: *Join, m: *Model, rows: round.Rows) !void {
         if (j.side.card == null) return;
-        const in = j.inputs(m, rows);
+        const in = j.inputs(m, rows, false);
         try fullLogits(&j.side, &in);
         gpu.synchronizeFor(m.stream, j.waitNs()) catch |err| {
             j.side.hung = true;

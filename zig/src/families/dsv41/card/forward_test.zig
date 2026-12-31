@@ -280,7 +280,7 @@ test "a close with a round still queued raises the fault first" {
     r.j.stop();
     try t.expect(!r.j.side.mem.failed()); // (no round)
     r.m.rd.head = .argmax;
-    try r.j.queue(&r.m, Two.rows());
+    try r.j.queue(&r.m, Two.rows(), false);
     r.j.stop();
     try t.expectEqual(slab.Why.closed, r.j.side.mem.fault(.host).?.why);
 }
