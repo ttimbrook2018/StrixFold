@@ -18,8 +18,8 @@ comptime {
 
 /// The kernels' parameter lists, in card.hip's order.
 pub const params = struct {
-    pub const Take = extern struct { slab: u64, group: u32, layer: u32, x: u64, pick: u64, wts: u64 };
-    pub const Give = extern struct { slab: u64, group: u32, layer: u32, own: u64 };
+    pub const Take = extern struct { slab: u64, group: u32, step: u32, x: u64, pick: u64, wts: u64 };
+    pub const Give = extern struct { slab: u64, group: u32, step: u32, own: u64 };
     pub const Tail = extern struct { slab: u64, group: u32, taps: u64, tok: u64, cand: u64, logits: u64 };
 };
 
@@ -49,9 +49,9 @@ pub fn queue(k: *const Kernels, hip: u64, e: *const prompt.Engine, rd: *round.Ro
     for (e.w.layers[0..slab.layers], 0..) |lay, l| for (0..d.groups) |g| {
         const n = d.group(g).n;
         const at: struct { u32, u32 } = .{ @intCast(g), @intCast(l) };
-        try launch(e, k.take, n, params.Take{ .slab = hip, .group = at[0], .layer = at[1], .x = rd.x, .pick = rd.pick, .wts = rd.mw });
+        try launch(e, k.take, n, params.Take{ .slab = hip, .group = at[0], .step = at[1], .x = rd.x, .pick = rd.pick, .wts = rd.mw });
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, n, c.swiglu_limit);
-        try launch(e, if (e.comm.rank == 0) k.give else k.give1, n, params.Give{ .slab = hip, .group = at[0], .layer = at[1], .own = rd.pm });
+        try launch(e, if (e.comm.rank == 0) k.give else k.give1, n, params.Give{ .slab = hip, .group = at[0], .step = at[1], .own = rd.pm });
     };
     for (0..d.groups) |g| try launch(e, k.tail, d.group(g).n, params.Tail{ .slab = hip, .group = @intCast(g), .taps = rd.taps, .tok = rd.amax, .cand = rd.hcr, .logits = rd.logits });
 }
@@ -151,8 +151,8 @@ test "a card round's launches at 1 to 16 rows on both ranks: order, grids and ar
         for (0..slab.layers) |l| for (0..d.groups) |g| {
             const n = d.count[g];
             for (got[i..][0..4], [_]usize{ 0x100, 0x10, 0x40, if (rank == 0) 0x200 else 0x300 }) |x, f| try t.expectEqual(f, x.f);
-            try t.expectEqual(params.Take{ .slab = base, .group = @intCast(g), .layer = @intCast(l), .x = r.rd.x, .pick = r.rd.pick, .wts = r.rd.mw }, try Fake.params(&got[i], params.Take));
-            try t.expectEqual(params.Give{ .slab = base, .group = @intCast(g), .layer = @intCast(l), .own = r.rd.pm }, try Fake.params(&got[i + 3], params.Give));
+            try t.expectEqual(params.Take{ .slab = base, .group = @intCast(g), .step = @intCast(l), .x = r.rd.x, .pick = r.rd.pick, .wts = r.rd.mw }, try Fake.params(&got[i], params.Take));
+            try t.expectEqual(params.Give{ .slab = base, .group = @intCast(g), .step = @intCast(l), .own = r.rd.pm }, try Fake.params(&got[i + 3], params.Give));
             try t.expect(got[i].grid == n and got[i].block == 256 and got[i + 3].grid == n and got[i + 3].block == 256);
             // decode_prep: x, its stride, pick, this layer's table; slots 6 (argument 8) and the group's rows (10)
             const prep = &got[i + 1];

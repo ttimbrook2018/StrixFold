@@ -12,6 +12,7 @@
 #define TF_DS_CARD_GROUPS 2     // row groups a round
 #define TF_DS_CARD_GROUP_ROWS 8 // rows a group at most
 #define TF_DS_CARD_LAYERS 40
+#define TF_DS_CARD_MAX_STEPS 52 // stock 40, the loop schedule 52 (prelude 24 + core 12 x2 + coda 4)
 #define TF_DS_CARD_D 5120
 #define TF_DS_CARD_SLOTS 6 // routed experts a row: pick and wts are [R, 6], without the shared expert
 #define TF_DS_CARD_TAPS 3
@@ -28,9 +29,9 @@
 // flags: u32 at OFF + group * 4096 + index * 64; the value is the round's epoch
 #define TF_DS_CARD_FLAG_GROUP 4096
 #define TF_DS_CARD_FLAG_STEP 64
-#define TF_DS_CARD_PUB_OFF 0x3000    // [group][layer]  x, pick, wts are there
-#define TF_DS_CARD_RET_OFF 0x5000    // [group][layer]  sum is there
-#define TF_DS_CARD_R1_OFF 0x7000     // [group][layer]  part 1 is there
+#define TF_DS_CARD_PUB_OFF 0x3000    // [group][step]  x, pick, wts are there
+#define TF_DS_CARD_RET_OFF 0x5000    // [group][step]  sum is there
+#define TF_DS_CARD_R1_OFF 0x7000     // [group][step]  part 1 is there
 #define TF_DS_CARD_TAPSF_OFF 0x9000  // [group][0]      the group's taps are there
 #define TF_DS_CARD_HEADF_OFF 0xB000  // [group][0]      the group's head output is there
 #define TF_DS_CARD_ENGRAMF_OFF 0xD000 // [0][j]         Engram layer j's rows (all groups') are there
@@ -90,8 +91,8 @@
 #endif
 
 // a fault word: never 0
-TF_DS_CARD_SLAB_FN uint32_t tf_ds_card_fault(uint32_t why, uint32_t at, uint32_t group, uint32_t layer) {
-    return why | at << 8 | group << 16 | layer << 24;
+TF_DS_CARD_SLAB_FN uint32_t tf_ds_card_fault(uint32_t why, uint32_t at, uint32_t group, uint32_t step) {
+    return why | at << 8 | group << 16 | step << 24;
 }
 // whether a flag holds epoch `want` or a later one, across the wrap
 TF_DS_CARD_SLAB_FN int tf_ds_card_reached(uint32_t flag, uint32_t want) { return (int32_t)(flag - want) >= 0; }
@@ -125,7 +126,9 @@ typedef struct {
     uint32_t engram;  // Engram layers whose rows the host lands: 2, or 0 (a test without them)
     uint32_t streams; // windows in the round
     uint32_t bucket;  // positions the index scores, of ratio 1 (round.bucketFor)
-    uint32_t pad0[3];
+    uint32_t steps;   // the schedule length: TF_DS_CARD_LAYERS (stock) or TF_DS_CARD_MAX_STEPS (loop)
+    uint32_t loop;    // 0: the stock schedule; 1: the loop schedule (core twice)
+    uint32_t pad0[1];
     int64_t id[TF_DS_CARD_ROWS], pos[TF_DS_CARD_ROWS]; // a row's token and its position in its stream
     int64_t slot[TF_DS_CARD_ROWS];                     // its stream's ring and raw stores
     int64_t base[TF_DS_CARD_ROWS], end[TF_DS_CARD_ROWS]; // its stream's extent in the pool, positions

@@ -459,9 +459,9 @@ fn placed(a: At, l: usize, start: u32) bool {
     return a.group < slab.max_groups and l < slab.layers and a.rows >= 1 and a.rows <= slab.max_group_rows and start <= slab.max_rows - a.rows;
 }
 
-/// tf_ds_card_poll_sum: layer l's routed sum into dst, fp32 [rows, 5120].
-pub fn pollSum(a: At, l: usize, dst: u64) PollArgs {
-    if (!placed(a, l, 0)) return .{};
+/// tf_ds_card_poll_sum: step's routed sum into dst, fp32 [rows, 5120].
+pub fn pollSum(a: At, step: usize, dst: u64) PollArgs {
+    if (!placed(a, step, 0)) return .{};
     return .{
         .slab = a.slab,
         .state = a.state,
@@ -469,9 +469,9 @@ pub fn pollSum(a: At, l: usize, dst: u64) PollArgs {
         .wait_ns = a.wait_ns,
         .src = @intCast(slab.sum_off + a.group * slab.part_step),
         .bytes = a.rows * slab.part_row,
-        .flag = @intCast(slab.flagAt(.ret, a.group, l)),
+        .flag = @intCast(slab.flagAt(.ret, a.group, step)),
         .epoch = a.epoch,
-        .fault = @bitCast(slab.Fault{ .why = .timeout, .at = .ret, .group = @intCast(a.group), .step = @intCast(l) }),
+        .fault = @bitCast(slab.Fault{ .why = .timeout, .at = .ret, .group = @intCast(a.group), .step = @intCast(step) }),
     };
 }
 /// tf_ds_card_poll_engram: the group's rows of Engram layer j (layer l of the model) into dst, bf16 [rows, 6144].

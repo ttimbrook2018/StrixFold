@@ -28,10 +28,10 @@ __device__ __forceinline__ void card_copy(void* dst, const void* src, uint32_t b
 }  // namespace
 
 /* x bf16 [R, 5120], pick int32 [R, 6], wts fp32 [R, 6]: exl3_experts.decode's inputs. Grid: the group's rows. */
-extern "C" __global__ void __launch_bounds__(256) tf_ds_card_take(uint8_t* slab, uint32_t group, uint32_t layer, uint2* x, int32_t* pick, float* wts) {
+extern "C" __global__ void __launch_bounds__(256) tf_ds_card_take(uint8_t* slab, uint32_t group, uint32_t step, uint2* x, int32_t* pick, float* wts) {
     __shared__ int go;
     const uint32_t r = blockIdx.x, t = threadIdx.x;
-    if (t == 0) go = card_wait(slab, CARD_RELAXED(&card_desc(slab)->epoch), TF_DS_CARD_PUB_OFF, TF_DS_CARD_AT_PUB, group, layer);
+    if (t == 0) go = card_wait(slab, CARD_RELAXED(&card_desc(slab)->epoch), TF_DS_CARD_PUB_OFF, TF_DS_CARD_AT_PUB, group, step);
     __syncthreads();
     if (!go) return;
     const uint8_t* s = slab + (uint64_t)group * TF_DS_CARD_X_STEP;
@@ -49,7 +49,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_card_take(uint8_t* slab,
 }
 
 /* own fp32 [R, 5120]: rank 0's routed experts. Grid: the group's rows. */
-extern "C" __global__ void __launch_bounds__(256) tf_ds_card_give(uint8_t* slab, uint32_t group, uint32_t layer, const float4* own) {
+extern "C" __global__ void __launch_bounds__(256) tf_ds_card_give(uint8_t* slab, uint32_t group, uint32_t step, const float4* own) {
     __shared__ int go;
     __shared__ uint32_t epoch;
     const uint32_t t = threadIdx.x;
@@ -60,7 +60,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_card_give(uint8_t* slab,
     for (uint32_t c = 0; c < C; ++c) a[c] = own[at + c * T]; // (before the wait: it hides their latency)
     if (t == 0) {
         epoch = CARD_RELAXED(&card_desc(slab)->epoch);
-        go = card_wait(slab, epoch, TF_DS_CARD_R1_OFF, TF_DS_CARD_AT_R1, group, layer);
+        go = card_wait(slab, epoch, TF_DS_CARD_R1_OFF, TF_DS_CARD_AT_R1, group, step);
     }
     __syncthreads();
     if (go) {
@@ -71,11 +71,11 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_card_give(uint8_t* slab,
 #pragma unroll
         for (uint32_t c = 0; c < C; ++c) sum[c * T] = make_float4(a[c].x + b[c].x, a[c].y + b[c].y, a[c].z + b[c].z, a[c].w + b[c].w);
     }
-    card_raise(slab, TF_DS_CARD_RET_OFF, group, layer, epoch, go != 0);
+    card_raise(slab, TF_DS_CARD_RET_OFF, group, step, epoch, go != 0);
 }
 
 /* own fp32 [R, 5120]: rank 1's routed experts. Grid: the group's rows. */
-extern "C" __global__ void __launch_bounds__(256) tf_ds_card_give1(uint8_t* slab, uint32_t group, uint32_t layer, const float4* own) {
+extern "C" __global__ void __launch_bounds__(256) tf_ds_card_give1(uint8_t* slab, uint32_t group, uint32_t step, const float4* own) {
     __shared__ int go;
     __shared__ uint32_t epoch;
     if (threadIdx.x == 0) {
@@ -85,7 +85,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_card_give1(uint8_t* slab
     __syncthreads();
     constexpr uint32_t row = D * 4;
     if (go) card_copy(slab + TF_DS_CARD_P1_OFF + (uint64_t)group * TF_DS_CARD_P_STEP + blockIdx.x * row, reinterpret_cast<const uint8_t*>(own) + (uint64_t)blockIdx.x * row, row);
-    card_raise(slab, TF_DS_CARD_R1_OFF, group, layer, epoch, go != 0);
+    card_raise(slab, TF_DS_CARD_R1_OFF, group, step, epoch, go != 0);
 }
 
 /* The round's rows [R]: taps bf16 [R, 3, 5120]; rank 0: tok u32 [R] (head 1), logits fp32 [R, vocab] (head 0) or cand, the

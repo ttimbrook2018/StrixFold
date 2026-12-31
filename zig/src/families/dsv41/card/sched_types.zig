@@ -64,6 +64,8 @@ pub fn poolOf(l: usize) ?usize {
 /// The streams' state on the card: slot 0's and position 0's addresses, and the RoPE tables (plain, compressed).
 pub const State = struct {
     ring: [layers]u64,
+    /// The loop schedule's pass-1 rings (core layers 24..35), per slot; M0c wires them.
+    pass_ring: [slab.pass_layers]u64 = @splat(0),
     /// [pool layer][codes, scales, index keys, index scales]
     planes: [4][4]u64,
     /// raw kv, raw score of layers 2, 8, 14

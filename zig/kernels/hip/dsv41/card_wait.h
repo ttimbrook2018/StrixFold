@@ -25,20 +25,20 @@ __device__ __forceinline__ bool card_faulted(const uint8_t* slab) {
 }
 
 // The iGPU's line; its first fault stays. Blocks that give up together may write different ones: the last is read.
-__device__ __forceinline__ void card_fault(uint8_t* slab, uint32_t why, uint32_t epoch, uint32_t at, uint32_t group, uint32_t layer) {
+__device__ __forceinline__ void card_fault(uint8_t* slab, uint32_t why, uint32_t epoch, uint32_t at, uint32_t group, uint32_t step) {
     tf_ds_card_slab_fault* f = reinterpret_cast<tf_ds_card_slab_fault*>(slab + TF_DS_CARD_FAULT_OFF) + (TF_DS_CARD_BY_IGPU - 1);
     if (CARD_RELAXED(&f->why) != 0) return;
     __hip_atomic_store(&f->epoch, epoch, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    __hip_atomic_store(&f->why, tf_ds_card_fault(why, at, group, layer), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&f->why, tf_ds_card_fault(why, at, group, step), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 // One thread a block: whether the flag reached the epoch before the limit and any fault; if not, the line says so.
 
-// index: the flag's place in its page (a round: the layer). often false: for all but one of a launch's many blocks.
-__device__ __forceinline__ bool card_wait(uint8_t* slab, uint32_t epoch, uint32_t off, uint32_t at, uint32_t group, uint32_t layer, uint32_t index, bool often) {
+// index: the flag's place in its page (a round: the step). often false: for all but one of a launch's many blocks.
+__device__ __forceinline__ bool card_wait(uint8_t* slab, uint32_t epoch, uint32_t off, uint32_t at, uint32_t group, uint32_t step, uint32_t index, bool often) {
     const uint32_t* flag = reinterpret_cast<const uint32_t*>(slab + tf_ds_card_flag_at(off, group, index));
     if (card_faulted(slab)) {
-        if (!tf_ds_card_reached(CARD_RELAXED(flag), epoch)) card_fault(slab, TF_DS_CARD_WHY_STOPPED, epoch, at, group, layer);
+        if (!tf_ds_card_reached(CARD_RELAXED(flag), epoch)) card_fault(slab, TF_DS_CARD_WHY_STOPPED, epoch, at, group, step);
         return false;
     }
     const uint64_t ticks = CARD_RELAXED(&reinterpret_cast<const tf_ds_card_slab_head*>(slab)->wait_ns) / 10;
@@ -46,11 +46,11 @@ __device__ __forceinline__ bool card_wait(uint8_t* slab, uint32_t epoch, uint32_
     for (uint32_t n = 1;; ++n) {
         if (tf_ds_card_reached(__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM), epoch)) return true;
         if (n % 16 == 0 && card_faulted(slab)) {
-            card_fault(slab, TF_DS_CARD_WHY_STOPPED, epoch, at, group, layer);
+            card_fault(slab, TF_DS_CARD_WHY_STOPPED, epoch, at, group, step);
             return false;
         }
         if (wall_clock64() - start >= ticks) {
-            card_fault(slab, TF_DS_CARD_WHY_TIMEOUT, epoch, at, group, layer);
+            card_fault(slab, TF_DS_CARD_WHY_TIMEOUT, epoch, at, group, step);
             return false;
         }
         if (often) __builtin_amdgcn_s_sleep(1);
