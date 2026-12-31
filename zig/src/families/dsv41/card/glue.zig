@@ -456,7 +456,7 @@ pub const At = struct { slab: u64, state: u64, wait_ns: u64, epoch: u32, group: 
 
 /// Whether the slab has a place for the group's rows at layer l; where not, a launch is all zero, which its ok refuses.
 fn placed(a: At, l: usize, start: u32) bool {
-    return a.group < slab.max_groups and l < slab.layers and a.rows >= 1 and a.rows <= slab.max_group_rows and start <= slab.max_rows - a.rows;
+    return a.group < slab.max_groups and l < slab.max_steps and a.rows >= 1 and a.rows <= slab.max_group_rows and start <= slab.max_rows - a.rows;
 }
 
 /// tf_ds_card_poll_sum: step's routed sum into dst, fp32 [rows, 5120].
@@ -493,9 +493,9 @@ fn publish(a: At, f: slab.Flag, index: usize) PublishArgs {
     return .{ .slab = a.slab, .state = a.state, .flag = @intCast(slab.flagAt(f, a.group, index)), .epoch = a.epoch, .group = a.group };
 }
 /// tf_ds_card_publish_x: layer l's expert input and choice.
-pub fn publishX(a: At, l: usize, x: u64, pick: u64, wts: u64) PublishArgs {
-    if (!placed(a, l, 0)) return .{};
-    var p = publish(a, .pub_x, l);
+pub fn publishX(a: At, step: usize, x: u64, pick: u64, wts: u64) PublishArgs {
+    if (!placed(a, step, 0)) return .{};
+    var p = publish(a, .pub_x, step);
     const o = a.group * slab.x_step;
     p.part = .{
         .{ .src = x, .dst = @intCast(slab.x_off + o), .bytes = a.rows * slab.x_row },

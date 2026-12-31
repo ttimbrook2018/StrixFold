@@ -12,7 +12,7 @@ const fill_slab = @import("fill_slab.zig");
 const Core = @import("link_core.zig").Core;
 
 /// Messages of a round or a chunk at most, either way.
-pub const max_messages = @max(slab.max_groups * (slab.layers + 1) + slab.engram_layers, fill_slab.max_parts * (fill_slab.layers + 1 + fill_slab.engram_layers) + 1);
+pub const max_messages = @max(slab.max_groups * (slab.max_steps + 1) + slab.engram_layers, fill_slab.max_parts * (fill_slab.layers + 1 + fill_slab.engram_layers) + 1);
 
 /// What the link's threads run.
 pub const Work = union(enum) {

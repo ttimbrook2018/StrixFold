@@ -104,7 +104,7 @@ pub const Sched = struct {
             // before the wait for the last step's sum: the projection reads nothing of the round
             if (d.engram != 0 and s.w.layers[l].eng.T != 0) try s.engramRows(d, k, l);
             if (si > 0) try s.poll(k, glue.pollSum(s.place(d, k), si - 1, s.grp[k].G));
-            try s.layer(d, k, l, slab.stepPass(si, loop), loop and l == slab.pass_core0, &cur[k]);
+            try s.layer(d, k, l, si, slab.stepPass(si, loop), loop and l == slab.pass_core0, &cur[k]);
         };
         for (0..n) |k| {
             s.where = .{ .step = steps, .layer = layers, .group = k };
@@ -240,7 +240,7 @@ pub const Sched = struct {
         try s.linears(k, R, &.{.{ .w = w, .xh = a.xeg, .ldx = slab.engram_k, .y = a.yeg, .ldy = 5 * D, .dt = .bf16 }});
     }
 
-    fn layer(s: *Sched, d: *const Desc, k: usize, l: usize, pass: u8, turn: bool, cur: *u64) Error!void {
+    fn layer(s: *Sched, d: *const Desc, k: usize, l: usize, si: usize, pass: u8, turn: bool, cur: *u64) Error!void {
         const w = &s.w.layers[l];
         const a = &s.grp[k];
         const g = &s.streams[k];
@@ -411,7 +411,7 @@ pub const Sched = struct {
         const r: glue.RoutePartsArgs = .{ .s = a.lg, .bias = w.bias, .pick = a.pick, .wts = a.wts, .scale = 1.5, .shared_id = 384, .ne = 384, .topk = slab.slots, .slots = slab.slots };
         if (!glue.routePartsOk(&r)) return s.refuse(.route_parts);
         try s.go(.route_parts, k, .{ .x = @intCast(R) }, glue.route_parts_block, 0, .{r});
-        try s.publish(k, glue.publishX(s.place(d, k), l, a.xF, a.pick, a.wts));
+        try s.publish(k, glue.publishX(s.place(d, k), si, a.xF, a.pick, a.wts));
         if (d.taps != 0 and l == layers - 1) try s.publish(k, glue.publishTaps(s.place(d, k), a.taps));
         // what the experts' time covers: the next coefficients and the shared expert
         h.x = cur.*;
