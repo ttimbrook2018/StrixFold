@@ -203,7 +203,7 @@ test "every failure of a round ends the pair, with nothing of the round left and
             const Late = struct {
                 var by: slab.By = undefined;
                 fn sync(_: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
-                    Rig.now.j.side.mem.fail(by, .{ .why = .timeout, .at = .pub_x, .group = 1, .layer = 12 });
+                    Rig.now.j.side.mem.fail(by, .{ .why = .timeout, .at = .pub_x, .group = 1, .step = 12 });
                     return 0;
                 }
             };
@@ -306,7 +306,7 @@ test "land's limit: Engram reads that do not come end the round at the slab's li
     const ms = @divTrunc(t0.durationTo(std.Io.Timestamp.now(t.io, .awake)).nanoseconds, std.time.ns_per_ms);
     try t.expect(ms >= 500 and ms < 10_000);
     const f = r.j.side.mem.fault(.host).?;
-    try t.expect(f.why == .timeout and f.at == .engram and f.layer == r.c.engram_layers.slice()[0]);
+    try t.expect(f.why == .timeout and f.at == .engram and f.step == r.c.engram_layers.slice()[0]);
     const failed = r.m.contextFailed();
     var it = r.j.aio.?.batches.valueIterator();
     while (it.next()) |b| b.left -= 1; // (deinit waits for the rest)

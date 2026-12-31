@@ -37,8 +37,8 @@ pub const Work = union(enum) {
 /// A chunk's message that may go out before the peer has begun the chunk: nothing of the peer's comes before it.
 pub fn early(site: slab.Site) bool {
     return switch (@backingInt(site.kind)) {
-        @backingInt(fill_slab.Kind.xf) => site.layer == 0,
-        @backingInt(fill_slab.Kind.engram) => site.layer == fill_slab.engram_at[0],
+        @backingInt(fill_slab.Kind.xf) => site.step == 0,
+        @backingInt(fill_slab.Kind.engram) => site.step == fill_slab.engram_at[0],
         else => false,
     };
 }

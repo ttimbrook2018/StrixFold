@@ -87,7 +87,7 @@ const Player = struct {
     fn find(x: *const Chunk, kind: fill.Kind, part: usize, layer: usize) usize {
         var i: usize = 0;
         while (fill.toRank0(x, i)) |m| : (i += 1) {
-            if (@backingInt(m.site.kind) == @backingInt(kind) and m.site.group == part and m.site.layer == layer) return i;
+            if (@backingInt(m.site.kind) == @backingInt(kind) and m.site.group == part and m.site.step == layer) return i;
         }
         unreachable;
     }

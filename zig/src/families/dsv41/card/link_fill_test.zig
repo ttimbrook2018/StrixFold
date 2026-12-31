@@ -242,7 +242,7 @@ const Place = struct {
             .back => .back,
             .engram => .eg1,
         };
-        return .{ .why = why, .at = at.at(), .group = p.m.site.group, .layer = p.m.site.layer };
+        return .{ .why = why, .at = at.at(), .group = p.m.site.group, .step = p.m.site.step };
     }
     /// Whether the sender's own limit ended at this message or one of the next three.
     fn stalls(p: *const Place, x: *const fill.Chunk, way: u1, f: ?slab.Fault) bool {

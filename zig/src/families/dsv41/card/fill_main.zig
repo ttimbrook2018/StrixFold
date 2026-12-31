@@ -385,7 +385,7 @@ fn fault(h: *Host, kind: []const u8) !bool {
     if (eql(u8, kind, "emb")) q.stop = .{ .r = .emb, .p = 0, .i = 0 };
     if (eql(u8, kind, "eg0")) q.stop = .{ .r = .eg0, .p = 0, .i = 0 };
     if (eql(u8, kind, "eg1")) q.stop = .{ .r = .eg1, .p = 2, .i = 1 };
-    if (eql(u8, kind, "peer")) h.m.s.fail(.link, .{ .why = .driver, .at = .none, .group = 0, .layer = 0 });
+    if (eql(u8, kind, "peer")) h.m.s.fail(.link, .{ .why = .driver, .at = .none, .group = 0, .step = 0 });
     if (eql(u8, kind, "begin")) q.cut = &.{ 100, 1000, 948 };
     if (eql(u8, kind, "launch")) h.f.q.base.w.layers[7].wqb.K2 = 11; // the scheduler must refuse it in the middle of a chunk
     const t = h.r.now();

@@ -20,6 +20,8 @@ pub const max_rows = 16;
 pub const max_groups = 2;
 pub const max_group_rows = 8;
 pub const layers = 40;
+/// The most steps a round runs: stock 40, the loop schedule 52 (prelude 24 + core 12 x2 + coda 4).
+pub const max_steps = 52;
 pub const hidden = 5120;
 /// Routed experts a row, as exl3_experts.decode takes them with slots = 6. The shared expert runs on the card.
 pub const slots = 6;
@@ -84,7 +86,7 @@ pub const Flag = enum(u8) {
     /// Words a group of this kind: the layers, the Engram layers (all in group 0's page), or one.
     pub fn count(f: Flag) usize {
         return switch (f) {
-            .pub_x, .ret, .r1 => layers,
+            .pub_x, .ret, .r1 => max_steps,
             .taps, .head => 1,
             .engram => engram_layers,
         };
@@ -124,7 +126,8 @@ pub const Fault = packed struct(u32) {
     why: Why,
     at: At = .none,
     group: u8 = 0,
-    layer: u8 = 0,
+    /// The step of the round (or fill) protocol that gave up; 0..51 for a round.
+    step: u8 = 0,
 };
 
 pub const Head = extern struct { magic: u32, version: u32, bytes: u64, wait_ns: u64, rank: u32, pad0: u32 = 0 };
@@ -156,7 +159,11 @@ pub const Desc = extern struct {
     engram: u32 = engram_layers,
     streams: u32,
     bucket: u32,
-    pad0: [3]u32 = @splat(0),
+    /// The schedule length: layers (40, stock) or max_steps (52, loop).
+    steps: u32 = layers,
+    /// 0: the stock schedule; 1: the loop schedule (core twice).
+    loop: u32 = 0,
+    pad0: [1]u32 = @splat(0),
     id: [max_rows]i64 = @splat(0),
     pos: [max_rows]i64 = @splat(0),
     slot: [max_rows]i64 = @splat(0),
@@ -184,7 +191,7 @@ pub const Span = struct { off: usize, len: usize };
 
 pub const Kind = enum(u8) { x = 1, part1 = 2, taps = 3, state = 4, engram = 5, _ };
 /// What a link message carries, in its header as a u32.
-pub const Site = packed struct(u32) { kind: Kind, group: u8 = 0, layer: u8 = 0, pad: u8 = 0 };
+pub const Site = packed struct(u32) { kind: Kind, group: u8 = 0, step: u8 = 0, pad: u8 = 0 };
 /// Before every message on the wire, little-endian. epoch: the round's; for state, the last round's.
 pub const Wire = extern struct { magic: u32 = magic, site: u32, epoch: u32, len: u32 };
 
@@ -202,9 +209,9 @@ pub const Message = struct {
     }
 };
 
-/// Rank 0's i-th message of a round: x of A0, B0, A1, .. B39, then the taps of A and of B; null: no more.
+/// Rank 0's i-th message of a round: x of A0, B0, A1, .. B51, then the taps of A and of B; null: no more.
 pub fn toRank1(d: *const Desc, i: usize) ?Message {
-    const n = layers * d.groups;
+    const n = max_steps * d.groups;
     if (i >= n) {
         const g = i - n;
         if (d.taps == 0 or g >= d.groups) return null;
@@ -216,7 +223,7 @@ pub fn toRank1(d: *const Desc, i: usize) ?Message {
     const r: usize = d.count[g];
     const o = g * x_step;
     return .{
-        .site = .{ .kind = .x, .group = @intCast(g), .layer = @intCast(l) },
+        .site = .{ .kind = .x, .group = @intCast(g), .step = @intCast(l) },
         .flag = flagAt(.pub_x, g, l),
         .parts = .{ .{ .off = x_off + o, .len = r * x_row }, .{ .off = pick_off + o, .len = r * pick_row }, .{ .off = wts_off + o, .len = r * pick_row } },
         .n = 3,
@@ -226,7 +233,7 @@ pub fn toRank1(d: *const Desc, i: usize) ?Message {
 /// The Engram layers of the model, in the slab's order.
 pub const engram_at = [engram_layers]usize{ 1, 14 };
 
-/// Rank 1's i-th message of a round: its partials A0, B0, A1, .. B39, each Engram layer's rows ahead of their need.
+/// Rank 1's i-th message of a round: its partials A0, B0, A1, .. B51, each Engram layer's rows ahead of their need.
 pub fn toRank0(d: *const Desc, i: usize) ?Message {
     var k = i;
     if (d.engram != 0) for (engram_at, 0..) |l, j| {
@@ -234,19 +241,19 @@ pub fn toRank0(d: *const Desc, i: usize) ?Message {
         if (i == at) return engramRows(d, j);
         if (i > at) k -= 1;
     };
-    if (k >= layers * d.groups) return null;
+    if (k >= max_steps * d.groups) return null;
     return part1(d, k % d.groups, k / d.groups);
 }
 
 fn engramRows(d: *const Desc, j: usize) Message {
     const part: Span = .{ .off = engram_off + j * engram_step, .len = d.rows * engram_row };
-    return .{ .site = .{ .kind = .engram, .layer = @intCast(engram_at[j]) }, .flag = flagAt(.engram, 0, j), .parts = .{ part, undefined, undefined }, .n = 1 };
+    return .{ .site = .{ .kind = .engram, .step = @intCast(engram_at[j]) }, .flag = flagAt(.engram, 0, j), .parts = .{ part, undefined, undefined }, .n = 1 };
 }
 
-/// Rank 1's partials of a group at a layer.
+/// Rank 1's partials of a group at a step.
 pub fn part1(d: *const Desc, g: usize, l: usize) Message {
     const part: Span = .{ .off = part1_off + g * part_step, .len = d.count[g] * part_row };
-    return .{ .site = .{ .kind = .part1, .group = @intCast(g), .layer = @intCast(l) }, .flag = flagAt(.r1, g, l), .parts = .{ part, undefined, undefined }, .n = 1 };
+    return .{ .site = .{ .kind = .part1, .group = @intCast(g), .step = @intCast(l) }, .flag = flagAt(.r1, g, l), .parts = .{ part, undefined, undefined }, .n = 1 };
 }
 
 // ---- the state's bytes in a staging buffer ----
@@ -256,6 +263,11 @@ pub const raw_rows = 64;
 /// A slot image in Model.snapCopy's order: 40 rings, then raw kv and raw score of layers 2, 8 and 14.
 pub const ring_bytes = ring_rows * head_dim * 2;
 pub const raw_bytes = raw_rows * head_dim * 4;
+/// The loop schedule's pass-1 rings: the core layers (24..35), each a window ring, per slot.
+/// (M0c extends image_bytes and state_step for them; M0a only fixes the sizes.)
+pub const pass_layers = 12;
+pub const pass_ring_bytes = ring_bytes;
+/// A slot image in Model.snapCopy's order: 40 rings, then raw kv and raw score of layers 2, 8 and 14.
 pub const image_bytes = layers * ring_bytes + 3 * 2 * raw_bytes;
 /// The layers with a compressed pool (config kv_source_layer_ids) and their ratios.
 pub const pool_layers = [_]u8{ 2, 8, 14, 20 };

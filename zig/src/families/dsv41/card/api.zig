@@ -205,7 +205,7 @@ pub fn describe(epoch: u32, rows: round.Rows, head: round.HeadMode, context_cap:
 pub fn checkSlab(mem: Slab) coll.Error!void {
     if (!mem.failed()) return;
     for (std.enums.values(slab.By)) |b| if (mem.fault(b)) |f|
-        std.log.warn("dsv41: card round {d}: the {s} gave up: why {d}, waiting for {d}, group {d}, layer {d}", .{ mem.desc().epoch, @tagName(b), @backingInt(f.why), @backingInt(f.at), f.group, f.layer });
+        std.log.warn("dsv41: card round {d}: the {s} gave up: why {d}, waiting for {d}, group {d}, step {d}", .{ mem.desc().epoch, @tagName(b), @backingInt(f.why), @backingInt(f.at), f.group, f.step });
     return error.CollectiveFailed;
 }
 
@@ -346,6 +346,6 @@ test "a fault becomes the error that ends the pair" {
     defer m.unmap();
     m.init(0, 1000);
     try checkSlab(m);
-    m.fail(.link, .{ .why = .peer, .at = .r1, .group = 1, .layer = 3 });
+    m.fail(.link, .{ .why = .peer, .at = .r1, .group = 1, .step = 3 });
     try std.testing.expectError(error.CollectiveFailed, checkSlab(m));
 }

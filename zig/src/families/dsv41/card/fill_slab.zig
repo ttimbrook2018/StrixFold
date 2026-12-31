@@ -230,7 +230,7 @@ pub const Kind = enum(u8) {
     engram = 20,
 
     fn site(k: Kind, part: usize, layer: usize) slab.Site {
-        return .{ .kind = @fromBackingInt(@intCast(@backingInt(k))), .group = @intCast(part), .layer = @intCast(layer) };
+        return .{ .kind = @fromBackingInt(@intCast(@backingInt(k))), .group = @intCast(part), .step = @intCast(layer) };
     }
 };
 
@@ -352,7 +352,7 @@ pub const Fill = struct {
 /// After a chunk's failure, from its slab to the rounds': no later round or chunk starts.
 pub fn carry(from: slab.Slab, to: slab.Slab) bool {
     for (std.enums.values(slab.By)) |b| if (from.fault(b)) |f| {
-        to.fail(.host, .{ .why = .stopped, .at = f.at, .group = f.group, .layer = f.layer });
+        to.fail(.host, .{ .why = .stopped, .at = f.at, .group = f.group, .step = f.step });
         return true;
     };
     return false;

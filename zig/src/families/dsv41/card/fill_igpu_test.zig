@@ -186,7 +186,7 @@ const Player = struct {
     fn main(p: *Player) void {
         p.play() catch |e| {
             p.err = e;
-            p.r.mem.s.fail(.host, .{ .why = .data, .at = .none, .group = 0, .layer = 0 });
+            p.r.mem.s.fail(.host, .{ .why = .data, .at = .none, .group = 0, .step = 0 });
         };
     }
 
@@ -241,7 +241,7 @@ fn chunk(r: *Rig, rank: u32, epoch: u32, rows: usize, back_rows: usize) !void {
         for (0..slab.layers + 1) |l| for (0..c.parts) |part| step(r, &c, rank, own, part, l) catch |e| break :ran e;
         if (back_rows > 0) handBack(r, &c) catch |e| break :ran e;
     };
-    ran catch r.mem.s.fail(.host, .{ .why = .data, .at = .none, .group = 0, .layer = 0 });
+    ran catch r.mem.s.fail(.host, .{ .why = .data, .at = .none, .group = 0, .step = 0 });
     th.join();
     if (p.err) |e| return e;
     try ran;
@@ -306,7 +306,7 @@ test "a flag that never comes: the wait ends at its limit, says what it lacked, 
         if (of_back) try igpu.back(&r.k, r.s, r.hip, &c, @intFromPtr(r.h.ptr), @intFromPtr(r.pre.ptr)) else try igpu.take(&r.k, r.s, r.hip, &c, 2, 13, @intFromPtr(r.x.ptr));
         const took = nowNs() - t0;
         try t.expect(took >= limit and took < 40 * @as(u64, limit));
-        const want: decode_slab.Fault = if (of_back) .{ .why = .timeout, .at = slab.Region.back.at(), .group = 0, .layer = slab.layers } else .{ .why = .timeout, .at = slab.Region.xf.at(), .group = 2, .layer = 13 };
+        const want: decode_slab.Fault = if (of_back) .{ .why = .timeout, .at = slab.Region.back.at(), .group = 0, .step = slab.layers } else .{ .why = .timeout, .at = slab.Region.xf.at(), .group = 2, .step = 13 };
         try t.expectEqual(want, line(&r).?);
         try t.expectEqual(epoch, r.mem.s.at(decode_slab.FaultLine, slab.fault_off + @sizeOf(decode_slab.FaultLine)).epoch);
         try nothingMoves(&r, &c);
@@ -347,19 +347,19 @@ test "another writer's fault ends a wait long before its limit; set before, it s
         const th = try std.Thread.spawn(.{}, struct {
             fn main(s: decode_slab.Slab, b: decode_slab.By) void {
                 sleepMs(30);
-                s.fail(b, .{ .why = .peer, .at = .none, .group = 0, .layer = 0 });
+                s.fail(b, .{ .why = .peer, .at = .none, .group = 0, .step = 0 });
             }
         }.main, .{ r.mem.s, by });
         const t0 = nowNs();
         try igpu.take(&r.k, r.s, r.hip, &c, 1, 4, @intFromPtr(r.x.ptr));
         th.join();
         try t.expect(nowNs() - t0 < 5_000_000_000);
-        try t.expectEqual(decode_slab.Fault{ .why = .stopped, .at = slab.Region.xf.at(), .group = 1, .layer = 4 }, line(&r).?);
+        try t.expectEqual(decode_slab.Fault{ .why = .stopped, .at = slab.Region.xf.at(), .group = 1, .step = 4 }, line(&r).?);
         try nothingMoves(&r, &c);
 
         r.mem.init(1, 30_000_000_000);
         r.mem.publish(c);
-        r.mem.s.fail(by, .{ .why = .driver, .at = .none, .group = 0, .layer = 0 });
+        r.mem.s.fail(by, .{ .why = .driver, .at = .none, .group = 0, .step = 0 });
         try nothingMoves(&r, &c);
         try t.expectEqual(null, line(&r)); // the flags they needed were up
     }

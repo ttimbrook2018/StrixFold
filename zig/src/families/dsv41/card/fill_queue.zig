@@ -146,7 +146,7 @@ pub const Queue = struct {
             .wait_ns = q.wait_ns,
             .flag = @intCast(fs.flagAt(r, p, index)),
             .epoch = c.epoch,
-            .fault = @bitCast(slab.Fault{ .why = .timeout, .at = r.at(), .group = @intCast(p), .layer = @intCast(l) }),
+            .fault = @bitCast(slab.Fault{ .why = .timeout, .at = r.at(), .group = @intCast(p), .step = @intCast(l) }),
         };
         if (!fg.waitOk(&a)) return q.refuse(.fill_wait);
         try q.goOn(.polls, Kernel.fill_wait, .{ .x = 1, .y = 1, .z = 1, .threads = 1 }, .{a});

@@ -135,7 +135,7 @@ pub const Impl = struct {
     /// The round cannot end: a fault on the host's line (the card's is its kernels'), so every other waiter returns.
     fn give_up(c: *Impl, why: slab.Why) void {
         const w = c.s.where;
-        c.mem.fail(.host, .{ .why = why, .group = @intCast(w.group), .layer = @intCast(w.layer) });
+        c.mem.fail(.host, .{ .why = why, .group = @intCast(w.group), .step = @intCast(w.layer) });
     }
 
     fn queueRound(ptr: *anyopaque, d: *const api.Desc) anyerror!void {

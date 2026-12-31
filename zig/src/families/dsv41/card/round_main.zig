@@ -76,7 +76,7 @@ fn fault(h: *Host, kind: []const u8) !bool {
     if (eql(u8, kind, "peer")) other = try std.Thread.spawn(.{}, struct {
         fn f(x: *Host) void {
             x.pause(50_000);
-            x.mem.fail(.link, .{ .why = .peer, .at = .r1, .group = 0, .layer = 0 });
+            x.mem.fail(.link, .{ .why = .peer, .at = .r1, .group = 0, .step = 0 });
         }
     }.f, .{h});
     if (eql(u8, kind, "gpu")) h.c.s.w.layers[7].wqb.T = 0x1000; // an address nothing is mapped at
@@ -112,8 +112,8 @@ fn fault(h: *Host, kind: []const u8) !bool {
     }
     if (rows) |j| {
         const f = h.mem.fault(.card) orelse return false;
-        if (f.at != .engram or f.layer != sched.engram_at[j]) {
-            std.debug.print("fault {s}: the card's line names {t}, layer {d}\n", .{ kind, f.at, f.layer });
+        if (f.at != .engram or f.step != sched.engram_at[j]) {
+            std.debug.print("fault {s}: the card's line names {t}, step {d}\n", .{ kind, f.at, f.step });
             return false;
         }
     }

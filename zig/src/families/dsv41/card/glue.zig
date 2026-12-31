@@ -471,7 +471,7 @@ pub fn pollSum(a: At, l: usize, dst: u64) PollArgs {
         .bytes = a.rows * slab.part_row,
         .flag = @intCast(slab.flagAt(.ret, a.group, l)),
         .epoch = a.epoch,
-        .fault = @bitCast(slab.Fault{ .why = .timeout, .at = .ret, .group = @intCast(a.group), .layer = @intCast(l) }),
+        .fault = @bitCast(slab.Fault{ .why = .timeout, .at = .ret, .group = @intCast(a.group), .step = @intCast(l) }),
     };
 }
 /// tf_ds_card_poll_engram: the group's rows of Engram layer j (layer l of the model) into dst, bf16 [rows, 6144].
@@ -486,7 +486,7 @@ pub fn pollEngram(a: At, l: usize, j: usize, dst: u64) PollArgs {
         .bytes = a.rows * slab.engram_row,
         .flag = @intCast(slab.flagAt(.engram, 0, j)),
         .epoch = a.epoch,
-        .fault = @bitCast(slab.Fault{ .why = .timeout, .at = .engram, .group = @intCast(a.group), .layer = @intCast(l) }),
+        .fault = @bitCast(slab.Fault{ .why = .timeout, .at = .engram, .group = @intCast(a.group), .step = @intCast(l) }),
     };
 }
 fn publish(a: At, f: slab.Flag, index: usize) PublishArgs {

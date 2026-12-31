@@ -257,7 +257,7 @@ fn lost(s: *api.Side, err: anyerror) error{CollectiveFailed} {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     for (std.enums.values(slab_base.By)) |b| if (s.mem.s.fault(b)) |f|
-        w.print("; the {s} gave up ({s}) at {s}, part {d}, layer {d}", .{ @tagName(b), std.enums.tagName(slab_base.Why, f.why) orelse "?", slab.atName(f.at), f.group, f.layer }) catch {};
+        w.print("; the {s} gave up ({s}) at {s}, part {d}, step {d}", .{ @tagName(b), std.enums.tagName(slab_base.Why, f.why) orelse "?", slab.atName(f.at), f.group, f.step }) catch {};
     std.log.warn("dsv41: rank {d}: prompt chunk {d} on the card failed: {s}{s}", .{ s.base.rank, s.epoch, @errorName(err), w.buffered() });
     s.mem.s.fail(.host, .{ .why = rounds.why(err) });
     _ = slab.carry(s.mem.s, s.base.mem);
@@ -401,7 +401,7 @@ const Feed = struct {
         f.rows(s, m, eh, seq, &f.c, &layer) catch |err| {
             f.err = err;
             const own: slab.Region = if (s.base.rank == 0) .eg0 else .eg1;
-            s.mem.s.fail(.host, .{ .why = .data, .at = own.at(), .layer = @intCast(slab.engram_at[layer]) });
+            s.mem.s.fail(.host, .{ .why = .data, .at = own.at(), .step = @intCast(slab.engram_at[layer]) });
         };
     }
 

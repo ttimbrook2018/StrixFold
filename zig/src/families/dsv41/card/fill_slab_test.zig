@@ -150,13 +150,13 @@ test "the link's messages: each place once a layer, in an order that never waits
         while (fill.toRank0(&c, i)) |m| : (i += 1) {
             in += m.len();
             if (m.site.kind == @as(slab.Kind, @fromBackingInt(@intCast(@backingInt(fill.Kind.engram))))) {
-                const j: usize = if (m.site.layer == 1) 0 else 1;
+                const j: usize = if (m.site.step == 1) 0 else 1;
                 try t.expectEqual(fill.engram_before[j] * c.parts, own);
                 try t.expectEqual(fill.flagAt(.eg1, m.site.group, j), m.flag);
                 continue;
             }
-            try t.expect(m.site.group == own % c.parts and m.site.layer == own / c.parts);
-            try t.expectEqual(fill.flagAt(.own1, m.site.group, m.site.layer), m.flag);
+            try t.expect(m.site.group == own % c.parts and m.site.step == own / c.parts);
+            try t.expectEqual(fill.flagAt(.own1, m.site.group, m.site.step), m.flag);
             own += 1;
         }
         try t.expectEqual(20 * c.parts, own);
@@ -168,7 +168,7 @@ test "the link's messages: each place once a layer, in an order that never waits
         var plain = c;
         plain.engram = 0;
         i = 0;
-        while (fill.toRank0(&plain, i)) |m| : (i += 1) try t.expect(m.site.layer == i / c.parts);
+        while (fill.toRank0(&plain, i)) |m| : (i += 1) try t.expect(m.site.step == i / c.parts);
         try t.expectEqual(20 * c.parts, i);
     };
 }
@@ -288,10 +288,10 @@ const Play = struct {
                 .back => .back,
                 .engram => .eg1,
             };
-            if (!p.wait(from, .link, m.flag, r, m.site.group, m.site.layer)) {
+            if (!p.wait(from, .link, m.flag, r, m.site.group, m.site.step)) {
                 p.gave_up[from] = m.site;
                 // (what a closed socket does: the other rank's receiver gives up too)
-                p.m[1 - from].s.fail(.link, .{ .why = .peer, .at = r.at(), .group = m.site.group, .layer = m.site.layer });
+                p.m[1 - from].s.fail(.link, .{ .why = .peer, .at = r.at(), .group = m.site.group, .step = m.site.step });
                 return;
             }
             for (m.parts[0..m.n]) |s| @memcpy(p.m[1 - from].s.span(s), p.m[from].s.span(s));
@@ -411,7 +411,7 @@ test "a fault of one slab ends the other's waits, and says where it came from" {
     try t.expect(!fill.carry(f.s, d) and !fill.carry(d, f.s) and !d.failed());
     f.s.fail(.igpu, .{ .why = .timeout, .at = Region.xf.at(), .group = 2, .layer = 9 });
     try t.expect(fill.carry(f.s, d));
-    try t.expectEqual(slab.Fault{ .why = .stopped, .at = Region.xf.at(), .group = 2, .layer = 9 }, d.fault(.host).?);
+    try t.expectEqual(slab.Fault{ .why = .stopped, .at = Region.xf.at(), .group = 2, .step = 9 }, d.fault(.host).?);
     try t.expectEqualStrings("xf", fill.atName(d.fault(.host).?.at));
     try t.expectEqualStrings("ret", fill.atName(.ret));
     try t.expectEqualStrings("?", fill.atName(@fromBackingInt(@intCast(99))));

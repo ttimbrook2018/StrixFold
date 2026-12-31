@@ -168,8 +168,8 @@ test "the link's messages: their order, their flags, a round's bytes" {
         while (slab.toRank1(&d, i)) |m| : (i += 1) {
             out += m.len();
             if (i >= 40 * d.groups) try t.expectEqual(slab.Kind.taps, m.site.kind) else {
-                try t.expect(m.site.layer == i / d.groups and m.site.group == i % d.groups);
-                try t.expectEqual(slab.flagAt(.pub_x, m.site.group, m.site.layer), m.flag);
+                try t.expect(m.site.step == i / d.groups and m.site.group == i % d.groups);
+                try t.expectEqual(slab.flagAt(.pub_x, m.site.group, m.site.step), m.flag);
             }
         }
         try t.expectEqual(41 * d.groups, i);
@@ -181,12 +181,12 @@ test "the link's messages: their order, their flags, a round's bytes" {
             back += m.len();
             if (m.site.kind == .engram) {
                 const j: usize = if (i == 0) 0 else 1;
-                try t.expect(m.site.layer == slab.engram_at[j] and m.flag == slab.flagAt(.engram, 0, j) and m.parts[0].off == slab.engram_off + j * slab.engram_step);
+                try t.expect(m.site.step == slab.engram_at[j] and m.flag == slab.flagAt(.engram, 0, j) and m.parts[0].off == slab.engram_off + j * slab.engram_step);
                 try t.expectEqual(if (j == 0) 0 else 13 * d.groups, parts); // (before layer 13's first partial)
                 continue;
             }
-            try t.expect(m.site.layer == parts / d.groups and m.site.group == parts % d.groups);
-            try t.expectEqual(slab.flagAt(.r1, m.site.group, m.site.layer), m.flag);
+            try t.expect(m.site.step == parts / d.groups and m.site.group == parts % d.groups);
+            try t.expectEqual(slab.flagAt(.r1, m.site.group, m.site.step), m.flag);
             parts += 1;
         }
         try t.expectEqual(40 * d.groups, parts);

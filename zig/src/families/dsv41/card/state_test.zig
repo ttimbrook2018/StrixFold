@@ -532,7 +532,7 @@ test "a move that fails sets one fault that names it, ends the link, and waits f
         fn fault(m: api.Slab, why: slab.Why, slot: u8, piece: ?u8) !void {
             const f = m.fault(.host).?;
             try t.expect(f.why == why and f.at == .state and f.group == slot);
-            if (piece) |i| try t.expectEqual(i, f.layer);
+            if (piece) |i| try t.expectEqual(i, f.step);
         }
     };
     // a wait that never ends

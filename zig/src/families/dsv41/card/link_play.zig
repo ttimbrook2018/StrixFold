@@ -124,7 +124,7 @@ fn experts(e: End, d: *const slab.Desc, how: How) !void {
     const t0 = now();
     while (slab.toRank0(d, i)) |m| {
         const g = m.site.group;
-        const l = m.site.layer;
+        const l = m.site.step;
         if (m.site.kind == .engram) {
             if (how.check) fill(e.mem, d.epoch, &m);
             e.mem.raise(m.flag, d.epoch);

@@ -124,7 +124,7 @@ const Move = struct {
     }
 
     fn site(i: usize) slab.Site {
-        return .{ .kind = .state, .group = @backingInt(if (i == 0) What.image else .rows), .layer = @truncate(i) };
+        return .{ .kind = .state, .group = @backingInt(if (i == 0) What.image else .rows), .step = @truncate(i) };
     }
 
     fn staging(x: *const Move, i: usize) []u8 {
@@ -197,7 +197,7 @@ const Move = struct {
             error.CollectiveFailed => .stopped,
             else => .driver,
         };
-        const f: slab.Fault = .{ .why = why, .at = .state, .group = @truncate(x.slot), .layer = @truncate(x.i) };
+        const f: slab.Fault = .{ .why = why, .at = .state, .group = @truncate(x.slot), .step = @truncate(x.i) };
         for ([_]slab.Slab{ x.s.base.mem, x.s.mem.s }) |m| m.fail(.host, f);
         x.s.base.link.abort();
         // copies queued before the error still use the slab

@@ -60,7 +60,7 @@ pub const Impl = struct {
 
     fn giveUp(f: *Impl, why: slab.Why) void {
         const w = f.q.where;
-        f.mem.s.fail(.host, .{ .why = why, .group = @intCast(w.part), .layer = @intCast(w.layer) });
+        f.mem.s.fail(.host, .{ .why = why, .group = @intCast(w.part), .step = @intCast(w.layer) });
     }
 
     fn begin(ptr: *anyopaque, x: *const Chunk) anyerror!void {
@@ -125,7 +125,7 @@ pub const Impl = struct {
         }
         if (f.mem.s.failed()) {
             for (std.enums.values(slab.By)) |b| if (f.mem.s.fault(b)) |x|
-                std.log.warn("dsv41: card chunk {d}: the {t} gave up: {s}, waiting for {s}, part {d}, layer {d}", .{ f.mem.chunk().epoch, b, std.enums.tagName(slab.Why, x.why) orelse "?", fs.atName(x.at), x.group, x.layer });
+                std.log.warn("dsv41: card chunk {d}: the {t} gave up: {s}, waiting for {s}, part {d}, step {d}", .{ f.mem.chunk().epoch, b, std.enums.tagName(slab.Why, x.why) orelse "?", fs.atName(x.at), x.group, x.step });
             f.c.broken = true; // (a fault is final, and the kernels' word for it is set)
         }
         if (f.c.broken) return error.CollectiveFailed;
@@ -332,7 +332,7 @@ fn selfTest(f: *Impl) !void {
             const wait = Io.Timestamp.now(f.io, .awake);
             while (!m.s.isUp(fs.flagAt(.xf, p, l), a.epoch)) {
                 if (m.s.failed() or wait.durationTo(Io.Timestamp.now(f.io, .awake)).nanoseconds > f.q.wait_ns) {
-                    m.s.fail(.host, .{ .why = .timeout, .at = fs.Region.xf.at(), .group = @intCast(p), .layer = @intCast(l) });
+                    m.s.fail(.host, .{ .why = .timeout, .at = fs.Region.xf.at(), .group = @intCast(p), .step = @intCast(l) });
                     card.finish() catch {};
                     try card.check();
                     return error.FlagLate;
@@ -341,7 +341,7 @@ fn selfTest(f: *Impl) !void {
             }
             const x = std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(m.bytesAt(&a, .xf, p, l))));
             for (x) |v| if (v & 0x7f80 == 0x7f80) {
-                m.s.fail(.host, .{ .why = .data, .group = @intCast(p), .layer = @intCast(l) });
+                m.s.fail(.host, .{ .why = .data, .group = @intCast(p), .step = @intCast(l) });
                 card.finish() catch {};
                 return error.CardChunkNotFinite;
             };

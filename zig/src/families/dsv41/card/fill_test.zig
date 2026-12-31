@@ -40,7 +40,7 @@ pub const Rec = struct {
     }
 
     fn lateFault() void {
-        rig.j.side.mem.s.fail(.igpu, .{ .why = .timeout, .at = slab.Region.xf.at(), .group = 2, .layer = 7 });
+        rig.j.side.mem.s.fail(.igpu, .{ .why = .timeout, .at = slab.Region.xf.at(), .group = 2, .step = 7 });
     }
     fn note(e: Ev) error{Refused}!void {
         got.append(gpa, e) catch @panic("test memory");

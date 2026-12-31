@@ -64,7 +64,7 @@ fn followAll(s: *Side, in: *const In, eh: *prompt.EngramHost, d: *const slab.Des
     // nothing above waits for these rows: the link's senders do, by their flags, and then the card's Engram layers
     at.at = .engram;
     for (in.e.c.engram_layers.slice(), 0..) |li, j| {
-        at.layer = @intCast(li);
+        at.step = @intCast(li);
         try land(s, eh, &reads, li, j, d);
     }
 }
@@ -194,7 +194,7 @@ fn lost(s: *Side, err: anyerror) error{CollectiveFailed} {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     for (std.enums.values(slab.By)) |b| if (s.mem.fault(b)) |f|
-        w.print("; the {s} gave up ({s}) at {s}, group {d}, layer {d}", .{ @tagName(b), std.enums.tagName(slab.Why, f.why) orelse "?", std.enums.tagName(slab.At, f.at) orelse "?", f.group, f.layer }) catch {};
+        w.print("; the {s} gave up ({s}) at {s}, group {d}, step {d}", .{ @tagName(b), std.enums.tagName(slab.Why, f.why) orelse "?", std.enums.tagName(slab.At, f.at) orelse "?", f.group, f.step }) catch {};
     std.log.warn("dsv41: rank {d}: card round {d} failed: {s}{s}", .{ s.rank, s.epoch, @errorName(err), w.buffered() });
     s.mem.fail(.host, .{ .why = why(err) }); // (no later round starts, whoever failed)
     s.link.abort(); // (the link's threads may be asleep by now: the other rank hears of it all the same)

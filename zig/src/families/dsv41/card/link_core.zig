@@ -403,7 +403,7 @@ pub const Core = struct {
         @memcpy(v[1..][0..parts.n], parts.v[0..parts.n]);
         // a peer that has not begun the round or chunk reads nothing: what may go out before that has the longer limit
         const waits = chunk.early(site);
-        var limit = if (waits or site.kind == .state or site.kind == .engram or (site.kind == .x and site.layer == 0)) l.late_ns else l.o.progress_ns;
+        var limit = if (waits or site.kind == .state or site.kind == .engram or (site.kind == .x and site.step == 0)) l.late_ns else l.o.progress_ns;
         var head: usize = @sizeOf(slab.Wire);
         var w: Wait = .{};
         while (head > 0 or !parts.done()) {
@@ -440,7 +440,7 @@ pub const Core = struct {
         if (!std.meta.eql(wire, want)) {
             const got: slab.Site = @bitCast(wire.site);
             if (l.giveUp(k, .mismatch, site)) std.log.warn("dsv41: card link: rank {d} cable {d} expected kind {d} group {d} layer {d} of round or chunk {d}, {d} bytes; the peer sent kind {d} group {d} layer {d} of round or chunk {d}, {d} bytes (magic {x})", .{
-                l.o.rank, k + 1, @backingInt(site.kind), site.group, site.layer, epoch, len, @backingInt(got.kind), got.group, got.layer, wire.epoch, wire.len, wire.magic,
+                l.o.rank, k + 1, @backingInt(site.kind), site.group, site.step, epoch, len, @backingInt(got.kind), got.group, got.step, wire.epoch, wire.len, wire.magic,
             });
             return error.CollectiveFailed;
         }
@@ -500,9 +500,9 @@ pub const Core = struct {
         // a socket that ends after another writer's fault is not the cause
         const why = if ((cause == .peer or cause == .driver) and l.mem.failed()) .stopped else cause;
         const at = chunk.atOf(site);
-        l.mem.fail(.link, .{ .why = why, .at = at, .group = site.group, .layer = site.layer });
+        l.mem.fail(.link, .{ .why = why, .at = at, .group = site.group, .step = site.step });
         l.hangUp(); // (before the line: a full log pipe must not keep the peer waiting)
-        if (why != .closed and why != .stopped) std.log.warn("dsv41: card link: rank {d} gave up on cable {d}: {s}, at {s}, group {d}, layer {d}", .{ l.o.rank, k + 1, @tagName(why), fill_slab.atName(at), site.group, site.layer });
+        if (why != .closed and why != .stopped) std.log.warn("dsv41: card link: rank {d} gave up on cable {d}: {s}, at {s}, group {d}, step {d}", .{ l.o.rank, k + 1, @tagName(why), fill_slab.atName(at), site.group, site.step });
         return true;
     }
 

@@ -167,7 +167,7 @@ test "a half that does not follow the other is given up after progress_ns, not a
         try through(&relays, &a, &b);
         const r, const s = if (receiver == 0) .{ &a, &b } else .{ &b, &a };
         try t.expectError(error.Timeout, r.result);
-        try t.expectEqual(slab.Fault{ .why = .timeout, .at = if (receiver == 1) .pub_x else .r1, .group = 1, .layer = 2 }, r.fault.?);
+        try t.expectEqual(slab.Fault{ .why = .timeout, .at = if (receiver == 1) .pub_x else .r1, .group = 1, .step = 2 }, r.fault.?);
         try t.expect(!Watch.up);
         try t.expectError(error.PeerLost, s.result);
         try t.expect(r.took_ns >= 200 * ms and a.took_ns < 2500 * ms and b.took_ns < 2500 * ms);
@@ -214,7 +214,7 @@ test "a header with any byte wrong is a mismatch that names its message, and its
         try through(&relays, &a, &b);
         const r, const s = if (receiver == 0) .{ &a, &b } else .{ &b, &a };
         try t.expectError(error.Mismatch, r.result);
-        try t.expectEqual(slab.Fault{ .why = .mismatch, .at = if (receiver == 1) .pub_x else .r1, .group = 1, .layer = 2 }, r.fault.?);
+        try t.expectEqual(slab.Fault{ .why = .mismatch, .at = if (receiver == 1) .pub_x else .r1, .group = 1, .step = 2 }, r.fault.?);
         try t.expect(!Watch.up);
         try t.expectError(error.PeerLost, s.result);
         try t.expect(a.took_ns < 2000 * ms and b.took_ns < 2000 * ms);
@@ -407,8 +407,8 @@ fn hold(r: *Rank, l: *Core, mem: slab.Slab) !void {
 /// A fault at a round's first wait. Which thread sees it first is chance: x, a partial, or the Engram rows before them.
 fn first(f: slab.Fault) bool {
     return f.group == 0 and switch (f.at) {
-        .pub_x, .r1 => f.layer == 0,
-        .engram => f.layer == slab.engram_at[0],
+        .pub_x, .r1 => f.step == 0,
+        .engram => f.step == slab.engram_at[0],
         else => false,
     };
 }

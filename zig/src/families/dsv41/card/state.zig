@@ -166,7 +166,7 @@ const Copy = struct {
     }
 
     fn site(what: What, i: usize) slab.Site {
-        return .{ .kind = .state, .group = @backingInt(what), .layer = @truncate(i) };
+        return .{ .kind = .state, .group = @backingInt(what), .step = @truncate(i) };
     }
 
     fn siteOf(_: *const Copy, i: usize) slab.Site {
@@ -244,7 +244,7 @@ const Copy = struct {
             else => .driver,
         };
         const m = x.m;
-        x.s.mem.fail(.host, .{ .why = why, .at = .state, .group = @truncate(m.slot), .layer = @truncate(x.i) });
+        x.s.mem.fail(.host, .{ .why = why, .at = .state, .group = @truncate(m.slot), .step = @truncate(x.i) });
         x.s.link.abort();
         // copies queued before the error still use the slab
         x.wait() catch {
