@@ -117,6 +117,7 @@ TF_FI void fill_gemm(const tf_ds_exl3_gargs& args) {
     extern "C" __global__ __launch_bounds__(NT) void tf_ds_card_fill_gemm_k##K2(const __grid_constant__ tf_ds_exl3_gargs args) { \
         fill_gemm<K2>(args);                                                                                          \
     }
+TF_DS_CARD_FILL_GEMM(8)
 TF_DS_CARD_FILL_GEMM(10)
 TF_DS_CARD_FILL_GEMM(12)
 TF_DS_CARD_FILL_GEMM(16)

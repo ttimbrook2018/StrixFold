@@ -375,6 +375,10 @@ test "the image is Model.snapCopy's, byte for byte" {
     defer p.deinit();
     p.hip[0].noise(1);
     var m: model.Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.eng = p.e;
     m.rings = &p.hip[0].rings;
     m.caches = p.cs[0];

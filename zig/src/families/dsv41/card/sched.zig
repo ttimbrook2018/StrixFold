@@ -162,7 +162,7 @@ pub const Sched = struct {
         const a = &s.grp[k];
         var z = a.Z;
         var cn: u64 = a.cn;
-        inline for (.{ .{ 10, Kernel.glinear_k10 }, .{ 12, Kernel.glinear_k12 }, .{ 16, Kernel.glinear_k16 } }) |v| {
+        inline for (.{ .{ 8, Kernel.glinear_k8 }, .{ 10, Kernel.glinear_k10 }, .{ 12, Kernel.glinear_k12 }, .{ 16, Kernel.glinear_k16 } }) |v| {
             var g: glue.GArgs = .{};
             var grid: i32 = 0;
             for (items) |i| if (i.w.K2 == v[0]) {
@@ -182,7 +182,7 @@ pub const Sched = struct {
                 try s.go(v[1], k, .{ .x = @intCast(grid) }, glue.dense_block, glue.denseSmem(rows), .{g});
             }
         }
-        for (items) |i| if (i.w.K2 != 10 and i.w.K2 != 12 and i.w.K2 != 16) return s.refuse(.glinear_k10);
+        for (items) |i| if (i.w.K2 != 8 and i.w.K2 != 10 and i.w.K2 != 12 and i.w.K2 != 16) return s.refuse(.glinear_k10);
     }
 
     fn rotate(s: *Sched, k: usize, rows: i32, x: u64, dt: glue.Dt, w: *const Lin, xh: u64) Error!void {
@@ -370,8 +370,8 @@ pub const Sched = struct {
                 cn += @intCast(@divExact(v.N, 128) * 4);
             }
             _ = p.add(&grid, &z, R, w.wob, a.xb, 8192, a.at, D, .f32, cn);
-            const kernel: Kernel = if (w.wob.K2 == 10) .glinear_pair_k10 else .glinear_pair_k12;
-            if (grid <= 0 or (w.wob.K2 != 10 and w.wob.K2 != 12) or !glue.pairOk(&p) or z - a.Z > z_bytes) return s.refuse(kernel);
+            const kernel: Kernel = if (w.wob.K2 == 8) .glinear_pair_k8 else if (w.wob.K2 == 10) .glinear_pair_k10 else .glinear_pair_k12;
+            if (grid <= 0 or (w.wob.K2 != 8 and w.wob.K2 != 10 and w.wob.K2 != 12) or !glue.pairOk(&p) or z - a.Z > z_bytes) return s.refuse(kernel);
             try s.go(kernel, k, .{ .x = @intCast(grid) }, glue.dense_block, glue.denseSmem(R), .{ p, a.ctl });
         }
         // the ffn site's critical path, the router, out

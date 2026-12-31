@@ -399,6 +399,10 @@ test "peekResume separates modes and treats null as stock" {
     defer tier.close();
 
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.rank = 0;
     var d: Disk = .{
         .gpa = gpa,

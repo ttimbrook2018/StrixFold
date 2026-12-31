@@ -180,7 +180,7 @@ const Tape = struct {
         if (k < std.enums.values(fill.Kernel).len) return switch (@as(fill.Kernel, @fromBackingInt(@intCast(k)))) {
             .fill_mix, .fill_mix0 => @sizeOf(fg.MixArgs),
             .fill_finish => @sizeOf(fg.FinishArgs),
-            .fill_gemm_k10, .fill_gemm_k12, .fill_gemm_k16 => @sizeOf(glue.GArgs),
+            .fill_gemm_k8, .fill_gemm_k10, .fill_gemm_k12, .fill_gemm_k16 => @sizeOf(glue.GArgs),
             .fill_engram_rot => @sizeOf(fg.EngramRotArgs),
             .fill_compress => @sizeOf(fg.CompressArgs),
             .fill_attn => @sizeOf(fg.AttnArgs),

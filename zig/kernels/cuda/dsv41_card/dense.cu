@@ -36,5 +36,6 @@ TF_DS_CARD_GLINEAR(16)
         if (TF_DS_CARD_DENSE_BREAK == 5 && K2 == 12) return;                                                          \
         tf_ds_card_dense::glinear_block<K2, true>(args, ctl);                                                         \
     }
+TF_DS_CARD_GLINEAR_PAIR(8)
 TF_DS_CARD_GLINEAR_PAIR(10)
 TF_DS_CARD_GLINEAR_PAIR(12)

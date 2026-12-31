@@ -116,6 +116,10 @@ test "a start with the card on is refused beside whatever needs the iGPUs' own r
     defer prompt.replay_floor = floor;
     prompt.replay_floor = true;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.head_argmax = .on;
     inline for (.{ "tile_select", "round_index", "dense_fuse" }) |n| @field(m, n) = .off;
     m.window_dir = null;

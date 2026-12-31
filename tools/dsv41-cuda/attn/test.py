@@ -649,7 +649,7 @@ _torch = None
 def compress2(kv, sc, d):
     global _torch
     if _torch is None:
-        _torch = C.Module(C.H.nvcc(C.REPO / "zig/kernels/cuda/dsv41_torch.cu", "dsv41_torch.cubin", (86,)))
+        _torch = C.Module(C.H.nvcc(C.REPO / "zig/kernels/cuda/dsv41_torch.cu", "dsv41_torch.cubin", C.H.SM))
     n = len(kv)
     out = Buf(n * d * 2)
     kb, sb = Buf.of(kv), Buf.of(sc)

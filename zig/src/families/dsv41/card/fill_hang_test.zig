@@ -201,6 +201,7 @@ const Follower = struct {
         try w.begin(gpa, .fill_begin, 0);
         try w.int(gpa, u32, 2);
         try w.int(gpa, u64, 4096);
+        try w.int(gpa, u8, 0);
         try w.ids(gpa, f.x.seq[0..4096]);
         try w.int(gpa, u32, 0); // no pictures
         try f.send();
@@ -229,6 +230,7 @@ test "rank 1's loop ends with a reader left behind: the prompt's ids it reads ar
     try w.int(gpa, u64, 0);
     try w.int(gpa, u32, 2048);
     try w.int(gpa, u64, 1 << 20);
+    try w.int(gpa, u8, 0);
     try w.int(gpa, u8, 0);
     try f.send();
     Read.begin();

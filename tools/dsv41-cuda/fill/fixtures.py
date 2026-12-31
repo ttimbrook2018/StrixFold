@@ -39,9 +39,9 @@ BROKEN = {
 
 def linears(st, k):
     g, ok = np.random.default_rng(3), True
-    for l, name, K2 in ((5, "attn.wo_a.slice.3", 10), (0, "attn.wo_a.slice.3", 12), (2, "attn.indexer.wk", 16)):
+    for l, name in ((5, "attn.wo_a.slice.3"), (0, "attn.wo_a.slice.3"), (2, "attn.indexer.wk")):
         tr, _, _, K, N, b = st.linear(l, name)
-        assert 2 * b == K2
+        K2 = 2 * b
         M, w = 1000, X.decode(tr, b).astype(np.float64)
         x = np.zeros((M, K), np.float16)
         for r in range(M):

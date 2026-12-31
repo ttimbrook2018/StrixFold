@@ -44,8 +44,8 @@ fn allowed(k: sched.Kernel, p: *anyopaque) bool {
         .hc_site, .hc_row, .hc_coef => C.tf_ds_card_hc_ok(arg(C.tf_ds_card_hc_args, p)) != 0,
         .engram_gate => C.tf_ds_card_engram_ok(arg(C.tf_ds_card_engram_args, p)) != 0,
         .embed_init => C.tf_ds_card_embed_ok(arg(C.tf_ds_card_embed_args, p)) != 0,
-        .glinear_k10, .glinear_k12, .glinear_k16 => C.tf_ds_card_glinear_ok(arg(C.tf_ds_exl3_gargs, p)) != 0,
-        .glinear_pair_k10, .glinear_pair_k12 => C.tf_ds_card_pair_ok(arg(C.tf_ds_card_pair_args, p)) != 0,
+        .glinear_k8, .glinear_k10, .glinear_k12, .glinear_k16 => C.tf_ds_card_glinear_ok(arg(C.tf_ds_exl3_gargs, p)) != 0,
+        .glinear_pair_k8, .glinear_pair_k10, .glinear_pair_k12 => C.tf_ds_card_pair_ok(arg(C.tf_ds_card_pair_args, p)) != 0,
         .rot_many => ok: {
             const a = arg(C.tf_ds_exl3_rargs, p);
             if (a.n < 1 or a.n > C.TF_DS_EXL3_GMAX) break :ok false;

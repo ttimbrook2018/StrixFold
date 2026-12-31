@@ -93,6 +93,10 @@ pub const Rig = struct {
         r.log = .{ .gpa = gpa };
         r.m = undefined;
         const m = &r.m;
+        m.loop = .{};
+        m.loop_host = null;
+        m.loop_resident = null;
+        m.loop_k = null;
         r.f.engine(&m.eng, &r.c, &r.log);
         for (&r.layers, 0..) |*l, i| l.* = .{ .idx = @intCast(i), .ratio = 1, .experts = exl3_experts.FakeDecode.table };
         r.w.layers = &r.layers;

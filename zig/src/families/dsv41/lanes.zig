@@ -3106,6 +3106,10 @@ test "greedy draws take the first largest logit" {
 
 test "retained histories preserve their replay and output reservations (PR #10: eight 100K histories)" {
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.pool_cap = 1 << 20;
     var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
     defer ln.snaps.deinit(std.testing.allocator);
@@ -3137,6 +3141,10 @@ test "retained histories preserve their replay and output reservations (PR #10: 
 test "a resume from a shared cut moves when another conversation's longer state lies past it in that extent" {
     const c = model.chunk_rows;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.pool_cap = 16 * c;
     var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
     defer ln.snaps.deinit(std.testing.allocator);
@@ -3167,6 +3175,10 @@ test "two prompts alike but for a same-size picture are on different paths: neit
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.pool_cap = 16 * c;
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     defer ln.snaps.deinit(gpa);
@@ -3210,6 +3222,10 @@ test "a state inside a reply: on the next turn's path by its ids; a turn without
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.pool_cap = 32 * c;
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     defer ln.snaps.deinit(gpa);
@@ -3238,6 +3254,10 @@ test "a state inside a reply resumes at any multiple of 128 before the replay, a
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.cfg.window = 128;
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     defer ln.snaps.deinit(gpa);
@@ -3266,6 +3286,10 @@ test "a chunk's frame says who runs its first layers: kind 19 only with prompt c
     var rings = [_]u64{ 1 << 20, 1 << 30 };
     var view: [2]u64 = undefined;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     passModel(&m, &cfg, &w, &rings, &view);
     m.world = 2;
     m.fan = .{};
@@ -3275,6 +3299,7 @@ test "a chunk's frame says who runs its first layers: kind 19 only with prompt c
     defer ln.wire.deinit(gpa);
     const peer: link.Link = .{ .fd = sv[1] };
     var s: lanes.Stream = undefined;
+    s.loop_policy = .off;
     var picture = [_]Span{.{ .at = 4, .row = 0, .len = 2 }};
     const image: [1]std.meta.Elem(@TypeOf(s.images)) = undefined;
     const Case = struct { start: usize = 0, len: usize = 3 * c, cut: bool = false, spans: []Span = &.{}, images: usize = 0, card: bool };
@@ -3303,6 +3328,7 @@ test "a chunk's frame says who runs its first layers: kind 19 only with prompt c
         try want.int(gpa, u32, @intCast(@min(c - x.start % c, x.len - x.start)));
         try want.int(gpa, u64, x.len - 128);
         try want.int(gpa, u8, @intFromBool(cf.pre_read));
+        try want.int(gpa, u8, @intFromBool(cf.loop));
         var buf: [64]u8 = undefined;
         try std.testing.expectEqualSlices(u8, want.buf.items, try peer.recvSpin(&buf, 0));
     };
@@ -3319,6 +3345,10 @@ test "a pass from inside a chunk runs to that chunk's end first, then whole chun
     var rings = [_]u64{ 1 << 20, 1 << 30 };
     var view: [2]u64 = undefined;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     passModel(&m, &cfg, &w, &rings, &view);
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     var s: lanes.Stream = undefined;
@@ -3343,6 +3373,10 @@ test "a pass from inside a chunk runs to that chunk's end first, then whole chun
 test "a resume whose move cannot fit beside its own rows runs in place and stales only the sibling past it (a near-1M layout)" {
     const gpa = std.testing.allocator;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.pool_cap = 2_097_152;
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     defer ln.snaps.deinit(gpa);
@@ -3370,6 +3404,10 @@ test "a resume from a shared cut with room after one eviction moves; the other c
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.pool_cap = 16 * c;
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     defer ln.snaps.deinit(gpa);
@@ -3395,6 +3433,10 @@ test "a resume whose extent leaves the pool and cannot move: its source goes sta
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.pool_cap = 16 * c;
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     defer ln.snaps.deinit(gpa);
@@ -3486,6 +3528,10 @@ test "a resume whose extent a live stream holds waits for it (ContextFull), then
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.pool_cap = 14 * c;
     m.io = std.testing.io;
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
@@ -3509,6 +3555,10 @@ test "a resume whose extent a live stream holds waits for it (ContextFull), then
 
 test "kept states give their room least recently used first: a resumed one goes last" {
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.pool_cap = 3 * 8192;
     var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
     defer ln.snaps.deinit(std.testing.allocator);
@@ -3539,6 +3589,10 @@ test "a dropped state's frame goes out whole or not at all, and only a sent fram
         _ = std.c.close(fd);
     };
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.world = 2;
     m.fan = .{};
     m.fan.links[0] = .{ .fd = sv[0] };
@@ -3870,7 +3924,15 @@ test "after a cut-in both ranks stand on the paused pass's slot, extent and ids 
         _ = std.c.close(fd);
     };
     var m0: Model = undefined;
+    m0.loop = .{};
+    m0.loop_host = null;
+    m0.loop_resident = null;
+    m0.loop_k = null;
     var m1: Model = undefined;
+    m1.loop = .{};
+    m1.loop_host = null;
+    m1.loop_resident = null;
+    m1.loop_k = null;
     var cfg: std.meta.Child(@TypeOf(m0.eng.c)) = undefined;
     var w: std.meta.Child(@TypeOf(m0.eng.w)) = undefined;
     var rings = [_]u64{ 1 << 20, 1 << 30 };
@@ -4187,6 +4249,10 @@ test "a cut-in refused before its first frame (ContextFull) leaves both ranks on
 
 test "an image pass reads whole unless TF_DS_FILL_IMAGES; a cut-in always; a text pass in slices" {
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
     var imgs: [1]lanes.stream.Image = undefined;
     var s: lanes.Stream = undefined;
@@ -4400,6 +4466,10 @@ test "a failed pair ends rank 0 with status 3 even when an atexit handler never 
 test "fillStart refuses TooManyImageRows before placement without evicting another chat's kept state" {
     const gpa = std.testing.allocator;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.card = null;
     m.context_cap = 2 * model.chunk_rows;
     m.eng.round_rows = 4;
@@ -4425,6 +4495,10 @@ test "fillStart refuses TooManyImageRows when placeResume would drop kept state 
     const gpa = std.testing.allocator;
     const c = model.chunk_rows;
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.card = null;
     m.context_cap = 12 * c;
     m.pool_cap = 12 * c;

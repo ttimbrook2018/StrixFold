@@ -338,7 +338,7 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     // the device
     if (try d.deviceCount() < 1) return need("an NVIDIA card: the driver sees none", .{}, error.NoCard);
     const cap = try d.capability(0);
-    if (cap < 86 or cap >= 90) return need("a card of compute capability 8.6 to 8.9 (its kernels' code), not {d}.{d}", .{ cap / 10, cap % 10 }, error.WrongCard);
+    if ((cap < 86 or cap >= 90) and cap != 120) return need("a card of compute capability 8.6 to 8.9 or 12.0 (its kernels' code), not {d}.{d}", .{ cap / 10, cap % 10 }, error.WrongCard);
     c.ctx = try cuda.Context.init(d, 0);
     errdefer c.ctx.deinit();
     defer c.leave();

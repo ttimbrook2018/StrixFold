@@ -79,9 +79,11 @@ pub const Kernel = enum {
     hc_coef,
     engram_gate,
     embed_init,
+    glinear_k8,
     glinear_k10,
     glinear_k12,
     glinear_k16,
+    glinear_pair_k8,
     glinear_pair_k10,
     glinear_pair_k12,
     rot_many,
@@ -110,7 +112,7 @@ pub const Kernel = enum {
     pub fn module(k: Kernel) Mod {
         return switch (k) {
             .hc_site, .hc_row, .hc_coef, .engram_gate, .embed_init => .mix,
-            .glinear_k10, .glinear_k12, .glinear_k16, .glinear_pair_k10, .glinear_pair_k12, .rot_many => .dense,
+            .glinear_k8, .glinear_k10, .glinear_k12, .glinear_k16, .glinear_pair_k8, .glinear_pair_k10, .glinear_pair_k12, .rot_many => .dense,
             .q_kv_norm, .kv_store, .attn_score, .attn_value, .rope_qd => .attn,
             .index_score_t2, .index_cand, .index_select, .index_wts, .iota_vis => .index,
             .gate_logits, .route_parts, .swiglu_rot, .head_argmax, .head_topk, .head_finite => .route,
@@ -121,7 +123,7 @@ pub const Kernel = enum {
     /// Its shared memory depends on the rows (dense.h).
     pub fn dynamicShared(k: Kernel) bool {
         return switch (k) {
-            .glinear_k10, .glinear_k12, .glinear_k16, .glinear_pair_k10, .glinear_pair_k12 => true,
+            .glinear_k8, .glinear_k10, .glinear_k12, .glinear_k16, .glinear_pair_k8, .glinear_pair_k10, .glinear_pair_k12 => true,
             else => false,
         };
     }

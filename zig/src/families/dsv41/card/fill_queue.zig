@@ -190,7 +190,7 @@ pub const Queue = struct {
 
     /// Linears of one input step, a launch for each bit width. t: the layer's tables; pos: the rows' positions (rope).
     fn linears(q: *Queue, rows: i32, items: []const Item, t: [2]u64, pos: u64) Error!void {
-        inline for (.{ .{ 10, Kernel.fill_gemm_k10 }, .{ 12, Kernel.fill_gemm_k12 }, .{ 16, Kernel.fill_gemm_k16 } }) |v| {
+        inline for (.{ .{ 8, Kernel.fill_gemm_k8 }, .{ 10, Kernel.fill_gemm_k10 }, .{ 12, Kernel.fill_gemm_k12 }, .{ 16, Kernel.fill_gemm_k16 } }) |v| {
             var a: glue.GArgs = .{};
             var grid: i32 = 0;
             for (items) |*i| if (i.w.K2 == v[0]) {
@@ -215,7 +215,7 @@ pub const Queue = struct {
                 try q.go(v[1], .{ .x = @intCast(grid), .y = 1, .z = 1, .threads = fg.block }, .{a});
             }
         }
-        for (items) |*i| if (i.w.K2 != 10 and i.w.K2 != 12 and i.w.K2 != 16) return q.refuse(Kernel.fill_gemm_k10);
+        for (items) |*i| if (i.w.K2 != 8 and i.w.K2 != 10 and i.w.K2 != 12 and i.w.K2 != 16) return q.refuse(Kernel.fill_gemm_k10);
     }
 
     /// Engram layer j's projection of part p, once both ranks' columns are there.

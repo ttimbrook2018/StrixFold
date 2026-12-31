@@ -1488,7 +1488,7 @@ pub const Model = struct {
 
     pub fn fillEitherLoop(m: *Model, on_card: bool, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool, loop_on: bool) !bool {
         if (!on_card) return m.fillChunkLoop(seq, start, n, replay, pre_read, loop_on);
-        if (loop_on) return error.CardLoopUnsupported;
+        if (loop_on and m.loop_resident != null) return error.CardLoopUnsupported;
         const x = m.card_fill orelse return error.NoCard;
         return x.run(m, seq, start, n, replay, pre_read);
     }
@@ -2343,7 +2343,7 @@ pub const Model = struct {
     }
 
     pub fn verifyLoop(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode, loop_on: bool) !void {
-        if (loop_on and m.card != null) return error.CardLoopUnsupported;
+        if (loop_on and m.loop_resident != null and m.card != null) return error.CardLoopUnsupported;
         return m.verifyRound(rows, absorb, read, head, loop_on) catch |err| if (m.card) |x| x.verifyFailed(m, err) else err;
     }
 
@@ -2363,10 +2363,10 @@ pub const Model = struct {
         m.rd.amax = m.amax;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
+        const lp = if (loop_on) (if (m.loop_resident) |*r| r else null) else null;
         if (m.card) |x| {
             try x.queue(m, rows);
         } else {
-            const lp = if (loop_on) (if (m.loop_resident) |*r| r else null) else null;
             try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, lp, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         }
 
@@ -2631,6 +2631,10 @@ test "the handshake names what orders a prompt chunk's gathers: split, zip, chun
 
 test "with reply states a dropped kept state's buffer serves the next one; without them it is freed" {
     var m: Model = undefined;
+    m.loop = .{};
+    m.loop_host = null;
+    m.loop_resident = null;
+    m.loop_k = null;
     m.snap_spare = null;
     m.snap_reuse = true;
     var b: gpu.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 }; // (address 0: a free calls no driver)

@@ -18,6 +18,7 @@ pub const Kernel = enum {
     fill_mix,
     fill_mix0,
     fill_finish,
+    fill_gemm_k8,
     fill_gemm_k10,
     fill_gemm_k12,
     fill_gemm_k16,
@@ -32,7 +33,7 @@ pub const Kernel = enum {
     pub fn module(k: Kernel) Mod {
         return switch (k) {
             .fill_mix, .fill_mix0, .fill_finish => .fill_mix,
-            .fill_gemm_k10, .fill_gemm_k12, .fill_gemm_k16, .fill_engram_rot => .fill_gemm,
+            .fill_gemm_k8, .fill_gemm_k10, .fill_gemm_k12, .fill_gemm_k16, .fill_engram_rot => .fill_gemm,
             .fill_compress, .fill_attn, .fill_ring => .fill_attn,
             .fill_wait => .fill_link,
         };

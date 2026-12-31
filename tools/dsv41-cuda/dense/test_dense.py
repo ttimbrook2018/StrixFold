@@ -164,12 +164,13 @@ def t_folds():
     print("folds  RoPE, output and input types, bias: done", flush=True)
 
 
-def t_pair(layer, k2):
+def t_pair(layer, k2=None):
     """wo_a's eight slices into u [M, 8192] and wo_b's rotated input, then wo_b; against rot_many of u, and one launch a slice.
     Then both in one launch: the bits of two, over poison and over another input's old rows, the rows' buffer 0, 8 or 24 bytes
     past a 512-byte boundary (a reader's sector then holds words of the next split too)."""
     A = [Lin((f"layers.{layer}.attn.wo_a.slice.{i}", i // 4), False) for i in range(8)]
     B = Lin(f"layers.{layer}.attn.wo_b", False)
+    if k2 is None: k2 = A[0].k2
     check(f"layer {layer} is K2 {k2}", all(l.k2 == k2 for l in A + [B]))
     u, y, y2 = (cu.alloc(16 * 8192 * 4) for _ in range(3))
     xb, xb2 = (cu.alloc(16 * 8192 * 2 + 512) for _ in range(2))
@@ -227,8 +228,8 @@ if "folds" in what:
     t_folds()
 STRESS = next((int(w[7:]) for w in what if w.startswith("stress=")), 48)
 if "pair" in what:
-    t_pair(12, 10)
-    t_pair(0, 12)
+    t_pair(12)
+    t_pair(0)
 print(f"{len(fails)} failures, {time.time() - t0:.0f} s")
 want = next((w[7:].split(";") for w in what if w.startswith("expect=")), None)
 if want is None:

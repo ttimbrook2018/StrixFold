@@ -40,7 +40,7 @@ def attr(a):
 
 SMS = attr(16)
 CC = attr(75) * 10 + attr(76)                                                       # the card's compute capability
-RUNS = tuple(a for a in (86, 89) if CC // 10 == 8 and a <= CC)                      # the built architectures whose code it runs
+RUNS = tuple(a for a in (86, 89, 120) if (CC // 10 == 8 and a in (86, 89) and a <= CC) or (CC // 10 == 12 and a == 120))  # the built architectures whose code it runs
 SM = tuple(int(x) for x in os.environ["TF_CARD_SM"].split(",")) if os.environ.get("TF_CARD_SM") else RUNS[-1:]
 if not SM or set(SM) - set(RUNS):
     names = lambda v: " and ".join(f"sm_{a}" for a in v) or "none of the kernels' builds"

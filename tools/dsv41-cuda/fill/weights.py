@@ -102,10 +102,18 @@ class Store:
     def norm(self):
         return self.raw(0, "norm.weight|None")
 
+    def bit_width(self, l, name):
+        prefix = "" if l is None else f"layers.{l}."
+        for r in (0, 1):
+            for key, (_, shape, _, _) in self.ix[r].items():
+                if key.split("|")[0] == prefix + name and key.endswith("|tr"):
+                    return shape[2] // 16
+        raise ValueError(f"no stored trellis for {name}")
+
     def linear(self, l, name):
         """(trellis int16 [K/16, N/16, 16 bits], suh [K], svh [N], K, N, bits) of the whole linear (l None: the head)."""
         K, N, sp = (D, 129280, "N") if l is None else linears(l)[name]
-        b = bits(name, l)
+        b = self.bit_width(l, name)
         parts = keys_of("" if l is None else f"layers.{l}.", name, K, N, sp, b)
         p = [[self.raw(r, k) for r, k, _, _ in parts[i:i + 3]] for i in range(0, len(parts), 3)]
         if sp is None:
