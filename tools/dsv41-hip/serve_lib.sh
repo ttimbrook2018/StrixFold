@@ -558,6 +558,9 @@ serve_env() {
     SERVE_ENV+=(TF_DS_CARD_SEND_CPU2="$CARD_SEND_CPU2" TF_DS_CARD_RECV_CPU2="$CARD_RECV_CPU2")
     [ "$CARD_PREFILL" = 0 ] || SERVE_ENV+=(TF_DS_CARD_PREFILL=1)
     [ -n "${CARD_GRAPHS:-}" ] && SERVE_ENV+=(TF_DS_CARD_GRAPHS="$CARD_GRAPHS")
+    [ -n "${LOOP_EXIT_CONF:-}" ] && SERVE_ENV+=(TF_DS_LOOP_EXIT_CONF="$LOOP_EXIT_CONF")
+    [ -n "${LOOP_EXIT_MIN_DRAFTS:-}" ] && SERVE_ENV+=(TF_DS_LOOP_EXIT_MIN_DRAFTS="$LOOP_EXIT_MIN_DRAFTS")
+    [ -n "${LOOP_EXIT_WARMUP:-}" ] && SERVE_ENV+=(TF_DS_LOOP_EXIT_WARMUP="$LOOP_EXIT_WARMUP")
     if [ "$RANK" = 0 ]; then SERVE_ENV+=(TF_DS_CARD_LIB="$CARD_LIB" TF_DS_CARD_WEIGHTS="$CARD_WEIGHTS"); fi
   fi
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off

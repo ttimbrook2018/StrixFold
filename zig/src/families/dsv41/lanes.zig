@@ -634,6 +634,8 @@ const Lane = struct {
     tel: Telemetry = .{},
     seq: u64 = 0, // round_sha's key: the request's number (Lanes.next_seq when its prompt logits were read)
     round: u64 = 0, // and its verify windows so far
+    loop_rounds: u64 = 0, // rounds where stream.wantsLoop() was true
+    exit_rounds: u64 = 0, // subset early-exited to T=1 by drafter confidence
 };
 
 /// A request's rounds as the reply's telemetry (engine_api Stats.telemetry_json, the reply's speculative.proposer):
@@ -885,9 +887,36 @@ pub const Lanes = struct {
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
+    /// Drafter-confidence early exit on looped rounds (TF_DS_LOOP_EXIT_CONF; 0 = off).
+    loop_exit_conf: f64 = 0,
+    loop_exit_min_drafts: usize = 2,
+    loop_exit_warmup: u64 = 1,
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        if (std.c.getenv("TF_DS_LOOP_EXIT_CONF")) |v| {
+            const raw = std.mem.span(v);
+            if (raw.len > 0) {
+                const parsed = std.fmt.parseFloat(f64, raw) catch 0;
+                if (parsed > 0 and parsed <= 1.0) ln.loop_exit_conf = parsed;
+            }
+        }
+        if (std.c.getenv("TF_DS_LOOP_EXIT_MIN_DRAFTS")) |v| {
+            const raw = std.mem.span(v);
+            if (raw.len > 0) {
+                const parsed = std.fmt.parseInt(usize, raw, 10) catch 2;
+                if (parsed >= 1) ln.loop_exit_min_drafts = parsed;
+            }
+        }
+        if (std.c.getenv("TF_DS_LOOP_EXIT_WARMUP")) |v| {
+            const raw = std.mem.span(v);
+            if (raw.len > 0) {
+                ln.loop_exit_warmup = std.fmt.parseInt(u64, raw, 10) catch 1;
+            }
+        }
+        if (ln.loop_exit_conf > 0) {
+            std.log.info("dsv41: loop early exit active: conf >= {d:.3}, min_drafts={d}, warmup={d}", .{ ln.loop_exit_conf, ln.loop_exit_min_drafts, ln.loop_exit_warmup });
+        }
         if (ln.peer != null) PeerWatch.start(m.followers());
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.round_ms;
@@ -1471,7 +1500,15 @@ pub const Lanes = struct {
         // TF_DS_HEAD_ARGMAX: greedy -> half argmaxes, sampled -> half top candidates; rank 1 follows the frame.
         const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
         // the round's recurrent-depth loop schedule: a shared round holds one loop group (engine.takeTurns)
-        const loop_on = windows[0].stream.wantsLoop();
+        const wants_loop = windows[0].stream.wantsLoop();
+        const early_exited = wants_loop and self.shouldEarlyExit(windows);
+        const loop_on = wants_loop and !early_exited;
+        if (wants_loop) for (windows) |w| {
+            if (self.streams.getPtr(w.stream)) |l| {
+                l.loop_rounds += 1;
+                if (early_exited) l.exit_rounds += 1;
+            }
+        };
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
             try self.wire.int(gpa, u8, @intFromEnum(head));
@@ -1675,6 +1712,22 @@ pub const Lanes = struct {
     /// The chance that each held draft lands with every earlier one, as the round loop's allocation reads it: the
     /// running product of the confidences' sigmoids (multi.py's conf rule: a sigmoid is the draft's survival once
     /// the earlier drafts survived, and the prefix survivals' sum is the expected kept drafts; draft.chooseK).
+    /// Drafter-confidence gate: skip Pass 1 (T=1) when every stream in the round is past warmup,
+    /// has at least `loop_exit_min_drafts` held drafts, and every held draft has sigmoid(conf) >= threshold.
+    fn shouldEarlyExit(self: *const Lanes, windows: []const be.Window) bool {
+        if (!(self.loop_exit_conf > 0) or self.m.loop_resident == null) return false;
+        for (windows) |w| {
+            const l = self.streams.getPtr(w.stream) orelse return false;
+            if (l.round < self.loop_exit_warmup) return false;
+            if (w.held < self.loop_exit_min_drafts or w.held > l.nheld) return false;
+            for (l.confs[0..w.held]) |cf| {
+                const p = 1.0 / (1.0 + exp(-@as(f64, cf)));
+                if (p < self.loop_exit_conf) return false;
+            }
+        }
+        return true;
+    }
+
     fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(ptr);
         const l = self.streams.getPtr(s) orelse return false;
@@ -2108,6 +2161,10 @@ pub const Lanes = struct {
         self.used[kv.value.slot] = false;
         s.telemetry_len = kv.value.tel.write(if (self.m.graphs) |*g| g else null, &s.telemetry_buf);
         noteColl(self.m, self.step, 0, "reply end");
+        if (self.loop_exit_conf > 0 and kv.value.loop_rounds > 0) {
+            const pct = @as(f64, @floatFromInt(kv.value.exit_rounds)) * 100.0 / @as(f64, @floatFromInt(kv.value.loop_rounds));
+            std.log.info("dsv41: loop early exit: seq={d} exited {d}/{d} think rounds ({d:.1}%)", .{ kv.value.seq, kv.value.exit_rounds, kv.value.loop_rounds, pct });
+        }
         if (kv.value.grammar) |c| {
             const l = kv.value;
             std.log.info("structured reply: {d} rows drawn under its grammar, {d:.1} us a row on the host ({d} token checks, {d} full masks)", .{ l.grammar_rows, @as(f64, @floatFromInt(l.grammar_ns)) / 1e3 / @as(f64, @floatFromInt(@max(l.grammar_rows, 1))), c.checks, c.masks });

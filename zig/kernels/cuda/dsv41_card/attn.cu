@@ -373,8 +373,14 @@ extern "C" __global__ __launch_bounds__(320) void tf_ds_card_q_kv_norm(tf_ds_car
 #pragma unroll
     for (int j = 0; j < 4; ++j) x[j] = __fmul_rn(e4m3_rt(fminf(fmaxf(__fdiv_rn(x[j], s), -448.0f), 448.0f)), s);
     const uint2 o = pack4_bf16(x);
-    if (a.kout) gp<uint2>(a.kout)[(int64_t)r * 128 + tid] = o;
     const int64_t slot = gp<const int64_t>(a.slots)[r];
+    if (a.kout) {
+        if (a.pad0 & 1) {
+            if (slot >= 0) gp<uint2>(a.kout)[slot * 128 + tid] = o;
+        } else {
+            gp<uint2>(a.kout)[(int64_t)r * 128 + tid] = o;
+        }
+    }
     if (slot >= 0) gp<uint2>(a.ring)[slot * 128 + tid] = o;
 }
 

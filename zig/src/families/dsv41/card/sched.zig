@@ -517,6 +517,10 @@ pub const Sched = struct {
         const query = index and !all;
         {
             var n: glue.QKvNormArgs = .{ .x = a.qa, .w = w.qn, .out = a.qr, .s0 = w.wqb.suh, .h0 = a.xq, .y = a.ykv, .wk = w.kvn, .cos = cos, .sin = sin, .pos = a.gl("pos"), .ring = ring, .slots = a.gl("wslot"), .xs = 1280, .rows = R, .eps = eps };
+            if (d.loop == 0 and s.st.pass_ring[0] != 0 and l >= slab.pass_core0 and l < slab.pass_core0 + slab.pass_layers) {
+                n.kout = s.st.pass_ring[l - slab.pass_core0];
+                n.pad0 = 1;
+            }
             if (query) {
                 n.s1 = w.iwqb.suh;
                 n.h1 = a.xiq;
