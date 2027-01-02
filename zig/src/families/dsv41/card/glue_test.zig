@@ -24,6 +24,7 @@ const structs = .{
     .{ glue.EmbedArgs, "tf_ds_card_embed_args" },             .{ glue.EngramArgs, "tf_ds_card_engram_args" },
     .{ glue.AttnArgs, "tf_ds_card_attn_args" },               .{ glue.QKvNormArgs, "tf_ds_card_q_kv_norm_args" },
     .{ glue.KvStoreArgs, "tf_ds_card_kv_store_args" },        .{ glue.RopeQdArgs, "tf_ds_card_rope_qd_args" },
+    .{ glue.RopeHeadsArgs, "tf_ds_card_rope_heads_args" },
     .{ glue.IndexArgs, "tf_ds_card_index_args" },             .{ glue.IndexSelectArgs, "tf_ds_card_index_select_args" },
     .{ glue.GateLogitsArgs, "tf_ds_card_gate_logits_args" },  .{ glue.RoutePartsArgs, "tf_ds_card_route_parts_args" },
     .{ glue.HeadFiniteArgs, "tf_ds_card_head_finite_args" },  .{ glue.SwigluArgs, "tf_ds_card_swiglu_args" },
@@ -31,6 +32,9 @@ const structs = .{
     .{ glue.PollArgs, "tf_ds_card_poll_args" },               .{ glue.Part, "tf_ds_card_part" },
     .{ glue.PublishArgs, "tf_ds_card_publish_args" },         .{ glue.Span, "tf_ds_card_span" },
     .{ glue.SpansArgs, "tf_ds_card_spans_args" },             .{ glue.Grid, "tf_ds_card_grid" },
+    .{ glue.LoopLoraAArgs, "tf_ds_card_loop_lora_a_args" },    .{ glue.LoopLoraBArgs, "tf_ds_card_loop_lora_b_args" },
+    .{ glue.LoopEntryMidArgs, "tf_ds_card_loop_entry_mid_args" }, .{ glue.LoopEntryOutArgs, "tf_ds_card_loop_entry_out_args" },
+    .{ glue.LoopCdArgs, "tf_ds_card_loop_cd_args" },          .{ glue.LoopReduceAddArgs, "tf_ds_card_loop_reduce_add_args" },
 };
 
 test "every struct has the C compiler's size, fields and offsets" {
@@ -84,6 +88,10 @@ test "the constants are the headers'" {
         .{ C.TF_DS_CARD_HEAD_TOPK_BLOCK, glue.topk_block },          .{ C.TF_DS_CARD_HEAD_TILE, glue.head_tile },
         .{ C.TF_DS_CARD_HEAD_WANT, glue.head_want },                 .{ C.TF_DS_CARD_LINK_BLOCK, glue.link_block },
         .{ C.TF_DS_CARD_LINK_STATE_BYTES, glue.link_state_bytes },   .{ C.TF_DS_CARD_SPANS_MAX, glue.spans_max },
+        .{ C.TF_DS_CARD_LOOP_BLOCK, glue.link_block },               .{ C.TF_DS_CARD_LOOP_ENTRY_BLOCK, glue.entry_block },
+        .{ C.TF_DS_CARD_LOOP_MAX_D, glue.loop_max_d },               .{ C.TF_DS_CARD_LOOP_LORA_RANK, 16 },
+        .{ C.TF_DS_CARD_LOOP_ENTRY_RANK, 128 },                      .{ C.TF_DS_CARD_LOOP_LORA_A_COLS, 2 },
+        .{ C.TF_DS_CARD_LOOP_LORA_B_ROWS, 8 },                       .{ C.TF_DS_CARD_LOOP_WAVES, 8 },
         .{ C.TF_DS_CARD_POLL_GRID, 1 },
     }) |p| try t.expectEqual(@as(i64, p[0]), @as(i64, p[1]));
     for (1..17) |r| {
@@ -149,6 +157,7 @@ test "each limit answers as the header's does, both ways" {
         .{ glue.QKvNormArgs, C.tf_ds_card_q_kv_norm_args, glue.qKvNormOk, C.tf_ds_card_q_kv_norm_args_ok },
         .{ glue.KvStoreArgs, C.tf_ds_card_kv_store_args, glue.kvStoreOk, C.tf_ds_card_kv_store_args_ok },
         .{ glue.RopeQdArgs, C.tf_ds_card_rope_qd_args, glue.ropeQdOk, C.tf_ds_card_rope_qd_args_ok },
+        .{ glue.RopeHeadsArgs, C.tf_ds_card_rope_heads_args, glue.ropeHeadsOk, C.tf_ds_card_rope_heads_args_ok },
         .{ glue.IndexSelectArgs, C.tf_ds_card_index_select_args, glue.indexSelectOk, C.tf_ds_card_index_select_ok },
         .{ glue.GateLogitsArgs, C.tf_ds_card_gate_logits_args, glue.gateLogitsOk, C.tf_ds_card_gate_logits_ok },
         .{ glue.RoutePartsArgs, C.tf_ds_card_route_parts_args, glue.routePartsOk, C.tf_ds_card_route_parts_ok },
@@ -198,7 +207,7 @@ test "each limit answers as the header's does, both ways" {
     for (0..20_000) |_| {
         var a: glue.SpansArgs = .{ .n = x.r.uintLessThan(u64, 48) };
         for (&a.s) |*s| s.* = .{ .dst = 16 + (x.wide() & ~@as(u64, 15)), .src = 32, .bytes = x.r.uintLessThan(u64, 1 << 17) * 4 };
-        if (x.r.boolean()) a.s[x.r.uintLessThan(usize, 46)].src = x.wide();
+        if (x.r.boolean()) a.s[x.r.uintLessThan(usize, glue.spans_max)].src = x.wide();
         try t.expectEqual(C.tf_ds_card_spans_ok(twin(C.tf_ds_card_spans_args, &a)) != 0, glue.spansOk(&a));
         if (a.n <= glue.spans_max) try t.expectEqual(C.tf_ds_card_spans_grid(twin(C.tf_ds_card_spans_args, &a)), glue.spansGrid(&a));
     }
@@ -211,6 +220,7 @@ test "grids and scratch sizes" {
         try t.expectEqual(@as(u32, @intCast(C.tf_ds_card_hc_row_grid(r))), glue.hcRowGrid(r));
         try t.expectEqual(@as(u32, @intCast(C.tf_ds_card_hc_coef_grid(r))), glue.hcCoefGrid(r));
         try t.expectEqual(@as(u32, @intCast(C.tf_ds_card_swiglu_rot_grid(r, 2304))), glue.swigluGrid(r, 2304));
+        try t.expectEqual(@as(u32, @intCast(C.tf_ds_card_swiglu_grid(r, 2304))), glue.swigluPlainGrid(r, 2304));
         try t.expectEqual(@as(u32, @intCast(C.tf_ds_card_dense_smem(r))), glue.denseSmem(r));
         try t.expectEqual(C.tf_ds_card_attn_scratch(r, 64), glue.attnScratch(i, 64));
         for ([_]i32{ 0, 1, 31, 32, 33, 512 }) |n| try sameGrid(C.tf_ds_card_attn_score_grid(r, 64, n), glue.attnScoreGrid(r, 64, n));
@@ -218,6 +228,7 @@ test "grids and scratch sizes" {
         try sameGrid(C.tf_ds_card_q_kv_norm_grid(r), glue.qKvNormGrid(r));
         for ([_]i32{ 128, 512 }) |d| try sameGrid(C.tf_ds_card_kv_store_grid(r, d), glue.kvStoreGrid(r, d));
         try sameGrid(C.tf_ds_card_rope_qd_grid(r), glue.ropeQdGrid(r));
+        try sameGrid(C.tf_ds_card_rope_heads_grid(r, 64, 64), glue.ropeHeadsGrid(r, 64, 64));
     }
     for ([_]i32{ 1, 4096, 4097, slab.vocab }) |n| try t.expectEqual(@as(u32, @intCast(C.tf_ds_card_head_tiles(n))), glue.headTiles(n));
 }
@@ -330,7 +341,7 @@ test "the link's launches are link.h's" {
         }
     };
     // no place in the slab: all zero, and refused
-    for ([_][4]u32{ .{ 0, 0, 0, 9 }, .{ 0, 0, 0, 0 }, .{ 2, 0, 0, 1 }, .{ 1, 40, 0, 1 }, .{ 1, 0, 9, 8 } }) |v| {
+    for ([_][4]u32{ .{ 0, 0, 0, 9 }, .{ 0, 0, 0, 0 }, .{ 2, 0, 0, 1 }, .{ 1, 52, 0, 1 }, .{ 1, 0, 9, 8 } }) |v| {
         const a: glue.At = .{ .slab = base, .state = st, .wait_ns = 5_000_000_000, .epoch = 77, .group = v[0], .start = v[2], .rows = v[3] };
         try same(C.tf_ds_card_poll_sum(base, st, a.wait_ns, 77, v[0], v[1], v[3], 0x4000), glue.pollSum(a, v[1], 0x4000));
         try same(C.tf_ds_card_poll_engram(base, st, a.wait_ns, 77, v[0], v[1], 0, v[2], v[3], 0x4000), glue.pollEngram(a, v[1], 0, 0x4000));
@@ -341,15 +352,18 @@ test "the link's launches are link.h's" {
         if (v[2] == 0) try t.expect(!glue.publishOk(&x) and !glue.pollOk(&glue.pollSum(a, v[1], 0x4000)));
     }
     var rings: [slab.layers]u64 = undefined;
+    var pass: [slab.pass_layers]u64 = undefined;
     var raws: [6]u64 = undefined;
     var planes: [4][4]u64 = undefined;
     for (&rings, 0..) |*r, i| r.* = 0x1000_0000 + i * 0x100_0000;
+    for (&pass, 0..) |*r, i| r.* = 0x5000_0000 + i * 0x100_0000;
     for (&raws, 0..) |*r, i| r.* = 0x9000_0000 + i * 0x100_0000;
     for (&planes, 0..) |*p, i| for (p, 0..) |*q, j| {
         q.* = 0x1_0000_0000 + (i * 4 + j) * 0x1000_0000;
     };
     for (0..2) |buf| for ([_]bool{ false, true }) |to_card| {
-        try same(C.tf_ds_card_spans_image(base, @intCast(buf), @intFromBool(to_card), 5, &rings, &raws), glue.spansImage(base, buf, to_card, 5, &rings, &raws));
+        try same(C.tf_ds_card_spans_image(base, @intCast(buf), @intFromBool(to_card), 5, &rings, &pass, slab.pass_layers, &raws), glue.spansImage(base, buf, to_card, 5, &rings, &pass, &raws));
+        try same(C.tf_ds_card_spans_image(base, @intCast(buf), @intFromBool(to_card), 5, &rings, &pass, 0, &raws), glue.spansImage(base, buf, to_card, 5, &rings, &[_]u64{}, &raws));
         for ([_][3]usize{ .{ 0, 0, 8192 }, .{ 65536, 100, 131 }, .{ 2, 4, 4 }, .{ 1024, 0, 1 } }) |p|
             try same(C.tf_ds_card_spans_pool(base, @intCast(buf), @intFromBool(to_card), p[0], p[1], p[2], &planes[0]), try glue.spansPool(base, buf, to_card, p[0], p[1], p[2], &planes));
     };

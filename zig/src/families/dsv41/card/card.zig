@@ -8,6 +8,8 @@ const slab = @import("slab.zig");
 const coll = @import("../coll.zig");
 pub const glue = @import("glue.zig");
 pub const sched = @import("sched.zig");
+const loop_adapter_host = @import("../loop_adapter_host.zig");
+const loop_resident = @import("../loop_resident.zig");
 const checks = @import("card_check.zig");
 const Registered = @import("host_map.zig").Registered;
 const Sched = sched.Sched;
@@ -42,6 +44,8 @@ pub const Impl = struct {
     mem: api.Slab,
     reg: Registered,
     modules: std.EnumArray(sched.Kernel.Mod, cuda.Module),
+    adapt_buf: ?cuda.DeviceBuffer = null,
+    pass: bool = false, // the slot image carries the loop resident's pass-1 rings (CardOptions.pass_rings)
     weights: cuda.DeviceBuffer,
     rope: cuda.DeviceBuffer,
     store: cuda.DeviceBuffer, // rings, raw stores, pools
@@ -210,7 +214,8 @@ pub const Impl = struct {
     fn image(ptr: *anyopaque, dir: api.Card.Dir, slot: usize, buf: usize) anyerror!void {
         const c = of(ptr);
         if (slot >= c.streams or buf >= slab.state_bufs) return error.BadSlot;
-        try c.copy(glue.spansImage(c.reg.ptr, buf, dir == .to_card, slot, &c.s.st.ring, &c.s.st.raws));
+        const pass: []const u64 = if (c.pass) c.s.st.pass_ring[0..] else &.{};
+        try c.copy(glue.spansImage(c.reg.ptr, buf, dir == .to_card, slot, &c.s.st.ring, pass, &c.s.st.raws));
     }
 
     fn poolRows(ptr: *anyopaque, dir: api.Card.Dir, base: usize, from: usize, to: usize, buf: usize) anyerror!void {
@@ -244,6 +249,7 @@ pub const Impl = struct {
         for (&c.s.stored) |*e| e.deinit();
         for (&c.s.streams) |*x| x.deinit();
         c.watch.next("the card's memory");
+        if (c.adapt_buf) |*b| b.free();
         for ([_]*cuda.DeviceBuffer{ &c.status, &c.scratch, &c.store, &c.rope, &c.weights }) |b| b.free();
         c.watch.next("the slab");
         c.dropHost();
@@ -312,6 +318,12 @@ pub fn open(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.CardOpt
 }
 comptime {
     if (@as(?api.OpenCard, open) == null) unreachable; // its type is the interface's
+}
+
+/// A [k, r] f32 -> the transposed [r, k] f32 uploaded to the card (the adapter's A operands).
+fn putAF32T(buf: *cuda.DeviceBuffer, dst: u64, a: []const f32, k: usize, r: usize, tmp: []f32) !void {
+    loop_resident.transposeF32(a, k, r, tmp[0 .. r * k]);
+    try buf.upload(dst - buf.ptr, std.mem.sliceAsBytes(tmp[0 .. r * k]));
 }
 
 pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.CardOptions, setup: *const Setup) !*Impl {
@@ -404,6 +416,112 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     errdefer c.status.free();
     c.pinned = try .alloc(d, slab.max_groups * (@sizeOf(sched.Glue) + @sizeOf(sched.Own)));
     errdefer if (!c.stray) c.pinned.free();
+    // the R5-A adapter (the loop schedule's r5a mode): the entry, the per-layer LoRA and the
+    // scratch on the card, uploaded from the adapter's files (the fp32 decode path).
+    if (o.adapter) |dir| {
+        const dims = loop_adapter_host.Dims{};
+        var h = try loop_adapter_host.HostAdapter.open(gpa, io, dir, dims);
+        defer h.close(io);
+        const r = dims.lora_rank;
+        const inter = dims.inter;
+        var need_bytes: usize = 0;
+        const ent_gs = need_bytes; need_bytes += dims.hc * dims.dim * 4;
+        const ent_gm = need_bytes; need_bytes += dims.hc * dims.dim * 4;
+        const ent_a = need_bytes; need_bytes += 2 * dims.dim * dims.entry_rank * 4;
+        const ent_b = need_bytes; need_bytes += dims.entry_rank * dims.dim * 4;
+        const lay0 = need_bytes;
+        const lay_bytes = 2 * r * dims.dim * 4 + 2 * r * dims.dim * 4 +
+            r * dims.q_rank * 4 + r * dims.head_dim * 4 + r * dims.q_rank * 4 +
+            r * dims.heads * dims.head_dim * 4 + dims.o_groups * r * dims.groupIn() * 4 +
+            dims.o_groups * r * dims.o_rank * 4 + r * 8192 * 4 + r * dims.dim * 4 +
+            r * inter * 4 + r * inter * 4 + r * inter * 4 + r * dims.dim * 4;
+        need_bytes += lay_bytes * slab.layers;
+        const scr0 = need_bytes;
+        const scr_group = @as(usize, slab.max_rows) * dims.dim * 2 + @as(usize, slab.max_rows) * dims.hc * dims.entry_rank * 4 +
+            @as(usize, slab.max_rows) * dims.hc * 4 * 4 + @max(dims.o_groups, 2) * @as(usize, slab.max_rows) * r * 4;
+        need_bytes += scr_group * slab.max_groups;
+        var buf: cuda.DeviceBuffer = try .alloc(d, need_bytes);
+        errdefer buf.free();
+        try buf.upload(ent_gs, h.entry[0]);
+        try buf.upload(ent_gm, h.entry[1]);
+        try buf.upload(ent_a, h.entry[2]);
+        try buf.upload(ent_b, h.entry[3]);
+        var adapt: sched.Adapt = .{
+            .entry = .{ .gs = buf.ptr + ent_gs, .gm = buf.ptr + ent_gm, .a = buf.ptr + ent_a, .b = buf.ptr + ent_b },
+            .out = .{ buf.ptr + scr0, buf.ptr + scr0 + scr_group },
+            .mid = .{ buf.ptr + scr0 + slab.max_rows * dims.dim * 2, buf.ptr + scr0 + scr_group + slab.max_rows * dims.dim * 2 },
+            .stat = .{ buf.ptr + scr0 + slab.max_rows * dims.dim * 2 + slab.max_rows * dims.hc * dims.entry_rank * 4, buf.ptr + scr0 + scr_group + slab.max_rows * dims.dim * 2 + slab.max_rows * dims.hc * dims.entry_rank * 4 },
+            .t = .{ buf.ptr + scr0 + slab.max_rows * dims.dim * 2 + slab.max_rows * dims.hc * dims.entry_rank * 4 + slab.max_rows * dims.hc * 4 * 4, buf.ptr + scr0 + scr_group + slab.max_rows * dims.dim * 2 + slab.max_rows * dims.hc * dims.entry_rank * 4 + slab.max_rows * dims.hc * 4 * 4 },
+        };
+        const pairbuf = try gpa.alloc(f32, dims.dim * 2 * r);
+        defer gpa.free(pairbuf);
+        const tbuf = try gpa.alloc(f32, @max(2 * r * dims.dim, r * @max(dims.groupIn(), inter / 2)));
+        defer gpa.free(tbuf);
+        var li: usize = 0;
+        while (li < slab.layers) : (li += 1) {
+            if (h.layers[li] == null) continue; // the adapter's layers only (core + coda)
+            const at = buf.ptr + lay0 + lay_bytes * li;
+            var slices: [loop_adapter_host.sites.len]loop_adapter_host.Slice = undefined;
+            var ns: usize = 0;
+            defer for (slices[0..ns]) |*x| x.free(gpa);
+            for (loop_adapter_host.sites, 0..) |site, i| {
+                slices[i] = try h.slice(gpa, li, site, 0, 1);
+                ns += 1;
+            }
+            const S = struct {
+                fn of(all: *const [loop_adapter_host.sites.len]loop_adapter_host.Slice, site: loop_adapter_host.Site) *const loop_adapter_host.Slice {
+                    return &all[@backingInt(site)];
+                }
+            };
+            const wqa = S.of(&slices, .wq_a);
+            const wkv = S.of(&slices, .wkv);
+            const wqb = S.of(&slices, .wq_b);
+            const wo = S.of(&slices, .wo_a);
+            const wob = S.of(&slices, .wo_b);
+            const w1 = S.of(&slices, .w1);
+            const w3 = S.of(&slices, .w3);
+            const w2 = S.of(&slices, .w2);
+            var off: usize = 0;
+            const in_a = at + off; off += 2 * r * dims.dim * 4;
+            const sh_a = at + off; off += 2 * r * dims.dim * 4;
+            const wq_a_b = at + off; off += r * dims.q_rank * 4;
+            const wkv_b = at + off; off += r * dims.head_dim * 4;
+            const wq_b_a = at + off; off += r * dims.q_rank * 4;
+            const wq_b_b = at + off; off += r * dims.heads * dims.head_dim * 4;
+            const wo_a_a = at + off; off += dims.o_groups * r * dims.groupIn() * 4;
+            const wo_a_b = at + off; off += dims.o_groups * r * dims.o_rank * 4;
+            const wo_b_a = at + off; off += r * 8192 * 4;
+            const wo_b_b = at + off; off += r * dims.dim * 4;
+            const w1_b = at + off; off += r * inter * 4;
+            const w3_b = at + off; off += r * inter * 4;
+            const w2_a = at + off; off += r * inter * 4;
+            const w2_b = at + off; off += r * dims.dim * 4;
+            loop_resident.packPair(wqa.a, wkv.a, pairbuf, dims.dim, r);
+            try putAF32T(&buf, in_a, pairbuf, dims.dim, 2 * r, tbuf);
+            loop_resident.packPair(w1.a, w3.a, pairbuf, dims.dim, r);
+            try putAF32T(&buf, sh_a, pairbuf, dims.dim, 2 * r, tbuf);
+            try buf.upload(wq_a_b - buf.ptr, std.mem.sliceAsBytes(wqa.b));
+            try buf.upload(wkv_b - buf.ptr, std.mem.sliceAsBytes(wkv.b));
+            try putAF32T(&buf, wq_b_a, wqb.a, wqb.k, r, tbuf);
+            try buf.upload(wq_b_b - buf.ptr, std.mem.sliceAsBytes(wqb.b));
+            for (0..wo.groups) |g| try putAF32T(&buf, wo_a_a + g * r * wo.k * 4, wo.a[g * wo.k * r ..][0 .. wo.k * r], wo.k, r, tbuf);
+            try buf.upload(wo_a_b - buf.ptr, std.mem.sliceAsBytes(wo.b));
+            try putAF32T(&buf, wo_b_a, wob.a, wob.k, r, tbuf);
+            try buf.upload(wo_b_b - buf.ptr, std.mem.sliceAsBytes(wob.b));
+            try buf.upload(w1_b - buf.ptr, std.mem.sliceAsBytes(w1.b));
+            try buf.upload(w3_b - buf.ptr, std.mem.sliceAsBytes(w3.b));
+            try putAF32T(&buf, w2_a, w2.a, w2.k, r, tbuf);
+            try buf.upload(w2_b - buf.ptr, std.mem.sliceAsBytes(w2.b));
+            adapt.layers[li] = .{
+                .in_a = in_a, .sh_a = sh_a, .wq_a_b = wq_a_b, .wkv_b = wkv_b,
+                .wq_b_a = wq_b_a, .wq_b_b = wq_b_b, .wo_a_a = wo_a_a, .wo_a_b = wo_a_b,
+                .wo_b_a = wo_b_a, .wo_b_b = wo_b_b, .w1_b = w1_b, .w3_b = w3_b,
+                .w2_a = w2_a, .w2_b = w2_b,
+            };
+        }
+        c.s.adapt = adapt;
+        c.adapt_buf = buf;
+    }
     try c.clear();
 
     c.reg = Registered.init(d, mem.mem) catch |err| return need("the slab's {d} MiB registered with CUDA", .{mem.mem.len / mib}, err);
@@ -445,6 +563,8 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     c.s.sms = @intCast(try c.ctx.attribute(.multiprocessor_count));
     c.s.keys = keys;
     c.s.engram = o.engram;
+    c.pass = o.pass_rings;
+    c.s.cd_omega = o.cd_omega;
     c.s.launches = 0;
     c.s.broken = .no;
     c.s.last = @splat(0);
@@ -477,6 +597,7 @@ const Plan = struct {
     ring: [slab.layers]usize = undefined,
     pass_ring: [slab.pass_layers]usize = undefined,
     anchor: [slab.max_groups]usize = undefined,
+    anchor_pre: [slab.max_groups]usize = undefined,
     raws: [6]usize = undefined,
     planes: [4][4]usize = undefined,
 
@@ -491,7 +612,8 @@ const Plan = struct {
         }.f;
         for (&p.ring) |*x| x.* = take(&at, streams * slab.ring_bytes);
         for (&p.pass_ring) |*x| x.* = take(&at, streams * slab.pass_ring_bytes);
-        for (&p.anchor) |*x| x.* = take(&at, slab.max_rows * slab.hidden * 2);
+        for (&p.anchor) |*x| x.* = take(&at, slab.max_rows * 4 * slab.hidden * 2);
+        for (&p.anchor_pre) |*x| x.* = take(&at, slab.max_rows * 4 * 4);
         for (&p.raws) |*x| x.* = take(&at, streams * slab.raw_bytes);
         for (&p.planes, slab.pool_ratio) |*l, ratio| for (l, slab.plane_row) |*x, row| {
             x.* = take(&at, pool / ratio * row);
@@ -504,6 +626,7 @@ const Plan = struct {
         for (&s.ring, p.ring) |*x, at| x.* = base + at;
         for (&s.pass_ring, p.pass_ring) |*x, at| x.* = base + at;
         for (&s.anchor, p.anchor) |*x, at| x.* = base + at;
+        for (&s.anchor_pre, p.anchor_pre) |*x, at| x.* = base + at;
         for (&s.raws, p.raws) |*x, at| x.* = base + at;
         for (&s.planes, p.planes) |*l, from| for (l, from) |*x, at| {
             x.* = base + at;

@@ -108,7 +108,7 @@ fn prepare(s: *Side, in: *const In) !slab.Desc {
     if (at != rows.ids.len) return error.BadRound;
     for (rows.ids) |id| if (id < 0 or id >= slab.vocab) return error.BadRound;
     const d = try api.describe(s.epoch +% 1, rows, in.head, in.context_cap, in.taps, in.loop_on);
-    try state.beforeRound(s, in.e, in.cs, in.rings, &d);
+    try state.beforeRound(s, in.e, in.cs, in.rings, &d, in.pass_rings);
     return d;
 }
 
@@ -348,6 +348,9 @@ pub const Join = struct {
                 .tables = m.kit_dir,
                 .print = print,
                 .print1 = std.mem.bytesToValue(u64, &theirs.print),
+                .adapter = m.loop.adapterDir(),
+                .pass_rings = if (m.loop_resident) |*r| r.pass_rings.len > 0 else false,
+                .cd_omega = m.loop.cd_omega,
             });
         } else {
             const eh = &(m.eh orelse return error.NoEngramTables);
@@ -411,7 +414,7 @@ pub const Join = struct {
     }
 
     fn inputs(j: *Join, m: *Model, rows: round.Rows, loop_on: bool) In {
-        return .{ .e = &m.eng, .rd = &m.rd, .ch = &m.ch, .cs = &m.caches, .rings = m.rings, .rows = rows, .head = m.rd.head, .context_cap = m.context_cap, .eh = if (j.side.rank == 1) &j.eh else null, .taps = m.dr != null, .loop_on = loop_on };
+        return .{ .e = &m.eng, .rd = &m.rd, .ch = &m.ch, .cs = &m.caches, .rings = m.rings, .pass_rings = if (m.loop_resident) |*r| r.pass_rings else &.{}, .rows = rows, .head = m.rd.head, .context_cap = m.context_cap, .eh = if (j.side.rank == 1) &j.eh else null, .taps = m.dr != null, .loop_on = loop_on and m.loop_resident != null };
     }
 
     /// In round.forward's place: the round queued.

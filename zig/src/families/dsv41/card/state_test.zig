@@ -19,6 +19,7 @@ const gap = 4096; // between any two stores
 pub const Mem = struct {
     bytes: []align(4096) u8,
     rings: [slab.layers]u64 = undefined,
+    pass: [slab.pass_layers]u64 = undefined,
     raw: [3][2]u64 = undefined,
     pool: [4][4]u64 = undefined,
 
@@ -28,6 +29,7 @@ pub const Mem = struct {
             const zero: u64 = if (pass == 0) 0 else @intFromPtr(m.bytes.ptr);
             var at: usize = gap * (1 + shift);
             for (&m.rings) |*r| place(r, zero, &at, streams * slab.ring_bytes);
+            for (&m.pass) |*r| place(r, zero, &at, streams * slab.pass_ring_bytes);
             for (&m.raw) |*l| for (l) |*r| place(r, zero, &at, streams * slab.raw_bytes);
             for (&m.pool, slab.pool_ratio) |*l, ratio| for (l, slab.plane_row) |*r, row| place(r, zero, &at, (cap / @as(usize, ratio) + 2) * row);
             if (pass == 0) m.bytes = try gpa.alignedAlloc(u8, .fromByteUnits(4096), at);
@@ -65,7 +67,16 @@ pub fn ptr(a: u64) [*]u8 {
 
 /// What a move may change in `dst`, by setGlue's formulas: the slot's image, and the rows of whole pairs in [from, to).
 pub fn expectMove(dst: *const Mem, src: *const Mem, slot: usize, base: usize, from: usize, to: usize) void {
+    expectMovePass(dst, src, slot, base, from, to, false);
+}
+
+/// The same, with the pass-1 rings' rows when the move carries them (a loop resident's image).
+pub fn expectMovePass(dst: *const Mem, src: *const Mem, slot: usize, base: usize, from: usize, to: usize, pass: bool) void {
     for (dst.rings, src.rings) |d, s| for (0..144) |r| {
+        const o = (slot * 144 + r) * 1024;
+        @memcpy(ptr(d + o)[0..1024], ptr(s + o));
+    };
+    if (pass) for (dst.pass, src.pass) |d, s| for (0..144) |r| {
         const o = (slot * 144 + r) * 1024;
         @memcpy(ptr(d + o)[0..1024], ptr(s + o));
     };
@@ -164,6 +175,7 @@ pub const Pair = struct {
     aborts: usize = 0,
     fail_push: ?usize = null,
     fail_card: ?usize = null,
+    pass: bool = false, // the slot image carries the pass-1 rings (the fake card's CardOptions.pass_rings)
 
     pub fn init(p: *Pair) !void {
         p.* = .{ .d = Drv.driver(), .c = undefined, .e = undefined, .hip = .{ try Mem.init(0), try Mem.init(2) }, .card = try Mem.init(1), .cs = undefined, .side = undefined };
@@ -249,6 +261,10 @@ pub const Pair = struct {
             move(dir, r + slot * slab.ring_bytes, h, slab.ring_bytes);
             h += slab.ring_bytes;
         }
+        if (p.pass) for (p.card.pass) |r| {
+            move(dir, r + slot * slab.ring_bytes, h, slab.ring_bytes);
+            h += slab.ring_bytes;
+        };
         for (p.card.raw) |l| for (l) |r| {
             move(dir, r + slot * slab.raw_bytes, h, slab.raw_bytes);
             h += slab.raw_bytes;
@@ -265,13 +281,16 @@ pub const Pair = struct {
     }
 
     fn toCard(p: *Pair, slot: usize, base: usize, from: usize, to: usize) !void {
-        try state.toCard(&p.side[0], &p.e, &p.cs[0], &p.hip[0].rings, slot, base, from, to);
+        const pr: []const u64 = if (p.pass) p.hip[0].pass[0..] else &.{};
+        try state.toCard(&p.side[0], &p.e, &p.cs[0], &p.hip[0].rings, slot, base, from, to, pr);
     }
     fn toHip(p: *Pair, slot: usize, base: usize, from: usize, to: usize) !void {
-        try state.toHip(&p.side[0], &p.e, &p.cs[0], &p.hip[0].rings, slot, base, from, to);
+        const pr: []const u64 = if (p.pass) p.hip[0].pass[0..] else &.{};
+        try state.toHip(&p.side[0], &p.e, &p.cs[0], &p.hip[0].rings, slot, base, from, to, pr);
     }
     fn follow(p: *Pair, slot: usize) !void {
-        try state.follow(&p.side[1], &p.e, &p.cs[1], &p.hip[1].rings, slot);
+        const pr: []const u64 = if (p.pass) p.hip[1].pass[0..] else &.{};
+        try state.follow(&p.side[1], &p.e, &p.cs[1], &p.hip[1].rings, slot, pr);
     }
     /// Both sides as after a stream's first round at `to`, nothing copied.
     fn own(p: *Pair, slot: usize, base: usize, to: usize) void {
@@ -286,6 +305,7 @@ pub fn twin(m: *const Mem) !Mem {
     @memcpy(c.bytes, m.bytes);
     const o = @intFromPtr(c.bytes.ptr) -% @intFromPtr(m.bytes.ptr);
     for (&c.rings) |*r| r.* +%= o;
+    for (&c.pass) |*r| r.* +%= o;
     for (&c.raw) |*l| for (l) |*r| {
         r.* +%= o;
     };
@@ -396,6 +416,47 @@ test "the image is Model.snapCopy's, byte for byte" {
     }
 }
 
+// The pass-1 rings hydrate from HIP's prefilled pass-1 KV on every move, whole rings: a slot reused
+// by a shorter second prompt reads exactly what HIP holds now (rows the shorter prompt never wrote too).
+test "the pass-1 rings hydrate from HIP, whole rings, on every move: a slot reused with a shorter prompt" {
+    var p: Pair = undefined;
+    try p.init();
+    defer p.deinit();
+    p.pass = true;
+    for (0..2) |req| {
+        p.reset(false);
+        p.hip[0].noise(101 + req);
+        p.card.noise(202 + req);
+        if (req == 1) {
+            // the shorter prompt: only the first 40 rows of each pass-1 ring are its; the rest is request 1's
+            for (p.hip[0].pass) |r| @memset(ptr(r)[0 .. 40 * 1024], @truncate(0x5a + req));
+        }
+        const hip = try twin(&p.hip[0]);
+        defer gpa.free(hip.bytes);
+        const card = try twin(&p.card);
+        defer gpa.free(card.bytes);
+        expectMovePass(&card, &p.hip[0], 0, 0, 0, 0, true);
+        try p.toCard(0, 0, 0, 0);
+        try expectSame(&card, &p.card); // (the whole ring, so the stale rows a shorter prompt leaves are HIP's)
+        try expectSame(&hip, &p.hip[0]); // (only read)
+        // the card goes on alone, then back: both ranks' HIP is what the card left
+        p.card.noise(303 + req);
+        p.own(0, 0, 0);
+        const h1 = try twin(&p.hip[1]);
+        defer gpa.free(h1.bytes);
+        const c2 = try twin(&p.card);
+        defer gpa.free(c2.bytes);
+        expectMovePass(&hip, &p.card, 0, 0, 0, 0, true);
+        expectMovePass(&h1, &p.card, 0, 0, 0, 0, true);
+        try p.toHip(0, 0, 0, 0);
+        try expectSame(&hip, &p.hip[0]);
+        try p.follow(0);
+        try expectSame(&h1, &p.hip[1]);
+        try expectSame(&c2, &p.card);
+        try t.expect(!p.side[0].mem.failed() and !p.side[1].mem.failed());
+    }
+}
+
 /// A round's stores as round.setGlue addresses them: position pos of the stream in `slot`, extent [base, end).
 pub fn storeRow(m: *const Mem, slot: usize, base: usize, end: usize, pos: usize, v: u64) void {
     for (m.rings, 0..) |r, l| @memset(ptr(r + (slot * 144 + pos % 144) * 1024)[0..1024], @truncate(v *% 31 +% l));
@@ -464,7 +525,7 @@ test "streams side by side, drafts refused, states kept inside replies, slots us
                 keep[k] = r.intRangeAtMost(usize, 1, n);
                 if (d.rows == slab.max_rows) break;
             }
-            for (&p.side, &p.cs, &p.hip) |*s, *cs, *h| try state.beforeRound(s, &p.e, cs, &h.rings, &d);
+            for (&p.side, &p.cs, &p.hip) |*s, *cs, *h| try state.beforeRound(s, &p.e, cs, &h.rings, &d, &[_]u64{});
             for (0..d.rows) |i| {
                 v += 1;
                 const k: usize = @intCast(d.slot[i]);
@@ -475,7 +536,7 @@ test "streams side by side, drafts refused, states kept inside replies, slots us
             // a state inside the reply, not at every mark (one already kept is skipped)
             const at = len[slot] / 128 * 128;
             if (at <= kept[slot] or r.uintLessThan(u8, 3) == 0) continue;
-            for (&p.side, &p.cs, &p.hip, 0..) |*s, *cs, *h, rank| try state.beforeSave(s, &p.e, cs, &h.rings, slot, if (rank == 0) at else 0);
+            for (&p.side, &p.cs, &p.hip, 0..) |*s, *cs, *h, rank| try state.beforeSave(s, &p.e, cs, &h.rings, slot, if (rank == 0) at else 0, &[_]u64{});
             kept[slot] = at;
             saves += 1;
             // all of the image, and every pool row below the state, those of earlier states too
@@ -505,7 +566,7 @@ test "a round that cannot be, and a save of a slot HIP owns, move nothing" {
         d.slot[2] = bad.slot;
         d.base[2] = bad.base;
         d.pos[2] = bad.pos;
-        try t.expectError(error.BadRound, state.beforeRound(s, &p.e, cs, rings, &d));
+        try t.expectError(error.BadRound, state.beforeRound(s, &p.e, cs, rings, &d, &[_]u64{}));
     }
     // a slot the card owns: another extent, or a start below what HIP was given
     d.slot[2] = 1;
@@ -513,10 +574,10 @@ test "a round that cannot be, and a save of a slot HIP owns, move nothing" {
     d.base[2] = 4096;
     for ([_]api.Slot{ .{ .owner = .card, .base = 0, .hip_to = 40 }, .{ .owner = .card, .base = 4096, .hip_to = 42 } }) |have| {
         s.slots[1] = have;
-        try t.expectError(error.BadRound, state.beforeRound(s, &p.e, cs, rings, &d));
+        try t.expectError(error.BadRound, state.beforeRound(s, &p.e, cs, rings, &d, &[_]u64{}));
     }
     try t.expectEqual(api.Slot{}, s.slots[0]);
-    try state.beforeSave(s, &p.e, cs, rings, 0, 128);
+    try state.beforeSave(s, &p.e, cs, rings, 0, 128, &[_]u64{});
     try t.expect(!s.mem.failed() and p.ops == 0 and Drv.calls == 0 and p.pushes == 0);
 }
 
@@ -599,4 +660,9 @@ test "a move that fails sets one fault that names it, ends the link, and waits f
         try t.expectError(error.CollectiveFailed, p.follow(slot));
         try Want.fault(p.side[1].mem, if (k == 5) .timeout else .mismatch, @intCast(slot), ([_]u8{ 0, 0, 0, 0, 1, 2 })[k]);
     }
+    // a pass-1 ring list that is neither empty nor the whole core: refused before any copy
+    p.reset(false);
+    try t.expectError(error.CollectiveFailed, state.toCard(&p.side[0], &p.e, &p.cs[0], &p.hip[0].rings, 0, 0, 0, 0, &[_]u64{ 1, 2 }));
+    try Want.fault(p.side[0].mem, .mismatch, 0, 0);
+    try t.expect(p.ops == 0 and Drv.calls == 0 and p.pushes == 0);
 }

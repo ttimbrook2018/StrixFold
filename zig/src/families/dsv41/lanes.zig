@@ -1862,7 +1862,7 @@ pub const Lanes = struct {
             try self.flush();
         }
         // ended first: after a failure here the errdefers' free may wait for the device without end
-        if (self.m.card) |x| card_state.beforeSave(&x.side, &self.m.eng, &self.m.caches, self.m.rings, l.slot, at) catch |err| {
+        if (self.m.card) |x| card_state.beforeSave(&x.side, &self.m.eng, &self.m.caches, self.m.rings, l.slot, at, if (self.m.loop_resident) |*r| r.pass_rings else &.{}) catch |err| {
             ended(err);
             return err;
         };
@@ -2816,7 +2816,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const s: usize = try r.int(u32);
                 try r.end();
                 if (s >= max_streams) return error.BadSlot;
-                if (m.card) |x| card_state.beforeSave(&x.side, &m.eng, &m.caches, m.rings, s, 0) catch |err| {
+                if (m.card) |x| card_state.beforeSave(&x.side, &m.eng, &m.caches, m.rings, s, 0, if (m.loop_resident) |*lr| lr.pass_rings else &.{}) catch |err| {
                     try refused(m, err);
                     continue;
                 };

@@ -151,7 +151,7 @@ fn putF32(d: *const gpu.Driver, dst: u64, values: []const f32) !void {
 }
 
 /// [A1 | A2] [k, 2r] from two A [k, r] matrices, the packed lora_a layout of in_a and sh_a.
-fn transposeF32(a: []const f32, k: usize, r: usize, out: []f32) void {
+pub fn transposeF32(a: []const f32, k: usize, r: usize, out: []f32) void {
     for (0..k) |i| {
         for (0..r) |j| {
             out[j * k + i] = a[i * r + j];
@@ -204,7 +204,7 @@ fn putB(d: *const gpu.Driver, dst: u64, b: []const f32, r: usize, n: usize, scal
     try put(d, dst, std.mem.sliceAsBytes(buf[0 .. n * r]));
 }
 
-fn packPair(a1: []const f32, a2: []const f32, out: []f32, k: usize, r: usize) void {
+pub fn packPair(a1: []const f32, a2: []const f32, out: []f32, k: usize, r: usize) void {
     for (0..k) |row| {
         @memcpy(out[row * 2 * r ..][0..r], a1[row * r ..][0..r]);
         @memcpy(out[row * 2 * r + r ..][0..r], a2[row * r ..][0..r]);

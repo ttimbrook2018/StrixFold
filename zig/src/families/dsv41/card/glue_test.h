@@ -7,6 +7,7 @@
 #include "../../../../kernels/cuda/dsv41_card/link.h"
 #include "../../../../kernels/cuda/dsv41_card/fill.h"
 #include "../../../../kernels/cuda/dsv41_card/fill_link.h"
+#include "../../../../kernels/cuda/dsv41_card/loop.h"
 
 // sizes and offsets from the C compiler itself: glue_test.c defines the table, one row a field
 typedef struct { const char* type; const char* field; unsigned long size, offset; } tf_ds_card_layout_row;

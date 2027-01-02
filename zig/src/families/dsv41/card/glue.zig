@@ -1,4 +1,5 @@
 //! The card kernels' argument structs, launch sizes and limits, as zig/kernels/cuda/dsv41_card's C headers have them.
+const std = @import("std");
 const slab = @import("slab.zig");
 
 pub const Dt = enum(i32) { f16 = 0, bf16 = 1, f32 = 2 };
@@ -312,6 +313,7 @@ pub const KvStoreArgs = extern struct {
     eps: f32 = 0,
 };
 pub const RopeQdArgs = extern struct { x: u64 = 0, out: u64 = 0, cos: u64 = 0, sin: u64 = 0, pos: u64 = 0, rows: i32 = 0, pad0: i32 = 0 };
+pub const RopeHeadsArgs = extern struct { x: u64 = 0, cos: u64 = 0, sin: u64 = 0, pos: u64 = 0, rows: i32 = 0, h: i32 = 0, hd: i32 = 0, rd: i32 = 0, flags: i32 = 0, pad0: i32 = 0 };
 
 /// span: a stream's last position - its first + 1, the most of any stream, over all launches that may overlap.
 pub fn attnOk(a: *const AttnArgs, span: i32) bool {
@@ -334,6 +336,10 @@ pub fn kvStoreOk(a: *const KvStoreArgs) bool {
 pub fn ropeQdOk(a: *const RopeQdArgs) bool {
     return a.rows > 0 and (a.x | a.out | a.cos | a.sin | a.pos) % 8 == 0;
 }
+pub fn ropeHeadsOk(a: *const RopeHeadsArgs) bool {
+    return a.rows > 0 and a.h > 0 and a.rd > 0 and @rem(a.rd, 8) == 0 and a.hd >= a.rd and @rem(a.hd, 8) == 0 and
+        a.x % 16 == 0 and (a.cos | a.sin) % 4 == 0 and a.pos % 8 == 0;
+}
 pub fn attnScoreGrid(rows: i32, heads: i32, n_idx: i32) Grid {
     return .{ .x = @intCast(rows), .y = @intCast(@divTrunc(heads, 32)), .z = 4 + (@as(u32, @intCast(n_idx)) + 31) / 32, .threads = 256 };
 }
@@ -351,6 +357,9 @@ pub fn kvStoreGrid(rows: i32, d: i32) Grid {
 }
 pub fn ropeQdGrid(rows: i32) Grid {
     return .{ .x = @intCast(rows), .y = 4, .z = 1, .threads = 256 };
+}
+pub fn ropeHeadsGrid(rows: i32, h: i32, rd: i32) Grid {
+    return .{ .x = @intCast((@as(u64, @intCast(rows)) * @as(u64, @intCast(h)) * @as(u64, @intCast(rd)) / 8 + 255) / 256), .y = 1, .z = 1, .threads = 256 };
 }
 
 // ---- index_abi.h ----
@@ -404,6 +413,9 @@ pub fn swigluOk(a: *const SwigluArgs) bool {
 pub fn swigluGrid(rows: i32, width: i32) u32 {
     return @intCast(@divTrunc(rows * @divTrunc(width, 128) + 3, 4));
 }
+pub fn swigluPlainGrid(rows: i32, width: i32) u32 {
+    return @intCast(@divTrunc(@as(i64, rows) * width + 127, 128));
+}
 pub const HeadFiniteArgs = extern struct { logits: u64 = 0, out: u64 = 0, ld: i64 = 0, n: i32 = 0, rows: i32 = 0 };
 pub const finite_block = 256;
 pub fn headFiniteOk(a: *const HeadFiniteArgs) bool {
@@ -430,8 +442,11 @@ pub fn headTiles(n: i32) u32 {
 // ---- link.h: the card's side of the slab ----
 
 pub const link_block = 256;
+/// The loop entry kernels' block (loop.h's TF_DS_CARD_LOOP_ENTRY_BLOCK): entry_mid and loop_cd
+/// are __launch_bounds__(128) and their reductions are written for 128 threads.
+pub const entry_block = 128;
 pub const link_state_bytes = 64;
-pub const spans_max = 46;
+pub const spans_max = 58; // an image: 40 rings, 12 pass-1 rings, 3 x 2 raw stores
 const publish_chunk = 131072;
 const spans_chunk = 16384;
 const wait_ns_max = 600_000_000_000;
@@ -446,6 +461,7 @@ pub const SpansArgs = extern struct {
 
     /// One copy between the card and the staging memory, either way.
     pub fn put(a: *SpansArgs, to_card: bool, card: u64, staging: u64, bytes: u64) void {
+        std.debug.assert(a.n < spans_max); // (a builder that emits more than spans_max is a bug, not a refusal)
         a.s[@intCast(a.n)] = .{ .dst = if (to_card) card else staging, .src = if (to_card) staging else card, .bytes = bytes };
         a.n += 1;
     }
@@ -561,10 +577,16 @@ pub fn spansOk(a: *const SpansArgs) bool {
 }
 
 /// tf_ds_card_spans_image: slot `slot`'s image in Model.snapCopy's order. rings and raws: slot 0's addresses.
-pub fn spansImage(slab_at: u64, buf: usize, to_card: bool, slot: usize, rings: *const [slab.layers]u64, raws: *const [6]u64) SpansArgs {
+/// pass_rings: the loop resident's pass-1 rings (none: the stock image), between the rings and the raws.
+pub fn spansImage(slab_at: u64, buf: usize, to_card: bool, slot: usize, rings: *const [slab.layers]u64, pass_rings: []const u64, raws: *const [6]u64) SpansArgs {
+    std.debug.assert(pass_rings.len <= slab.pass_layers);
     var a: SpansArgs = .{};
     var at = slab_at + slab.state_off + buf * slab.state_step;
     for (rings) |r| {
+        a.put(to_card, r + slot * slab.ring_bytes, at, slab.ring_bytes);
+        at += slab.ring_bytes;
+    }
+    for (pass_rings) |r| {
         a.put(to_card, r + slot * slab.ring_bytes, at, slab.ring_bytes);
         at += slab.ring_bytes;
     }
@@ -572,6 +594,7 @@ pub fn spansImage(slab_at: u64, buf: usize, to_card: bool, slot: usize, rings: *
         a.put(to_card, r + slot * slab.raw_bytes, at, slab.raw_bytes);
         at += slab.raw_bytes;
     }
+    std.debug.assert(a.n == slab.layers + pass_rings.len + 6); // (40 rings, the pass-1 rings, 6 raw stores)
     return a;
 }
 /// tf_ds_card_spans_pool, by slab.poolSpans' list. planes: [pool layer][plane], row 0.
@@ -581,4 +604,139 @@ pub fn spansPool(slab_at: u64, buf: usize, to_card: bool, base: usize, from: usi
     var a: SpansArgs = .{};
     for (list) |p| a.put(to_card, planes[p.pool][p.plane] + p.first * slab.plane_row[p.plane], slab_at + slab.state_off + buf * slab.state_step + p.off, p.len);
     return a;
+}
+
+// ---- the R5-A loop-adapter kernels (loop.cu, loop.h): the entry transform, the projection
+// LoRA deltas, the row-local reduction and LoopCD. The args mirror loop.h's structs field for
+// field (the kernels take them by value); the ok checks see the arguments only.
+
+pub const LoopLoraAArgs = extern struct {
+    x: u64,
+    a: u64,
+    t: u64,
+    ldx: u64,
+    x_gstride: u64,
+    a_gstride: u64,
+    k: u32,
+    c: u32,
+    r: u32,
+    g: u32,
+    x_kind: u32,
+    a_kind: u32,
+    pad0: u32 = 0,
+};
+
+pub const LoopLoraBArgs = extern struct {
+    t: u64,
+    b: u64,
+    out: u64,
+    t_gstride: u64,
+    b_gstride: u64,
+    o_gstride: u64,
+    ldo: u64,
+    t_ld: u32,
+    n: u32,
+    r: u32,
+    g: u32,
+    out_kind: u32,
+    b_kind: u32,
+    pad0: u32 = 0,
+    scale: f32,
+};
+
+pub const LoopEntryMidArgs = extern struct {
+    anchor: u64,
+    s: u64,
+    a: u64,
+    mid: u64,
+    stat: u64,
+    rs: u32,
+    d: u32,
+    pad0: u32 = 0,
+};
+
+pub const LoopEntryOutArgs = extern struct {
+    anchor: u64,
+    s: u64,
+    stat: u64,
+    mid: u64,
+    b: u64,
+    gs: u64,
+    gm: u64,
+    out: u64,
+    r: u32,
+    hc: u32,
+    d: u32,
+    pad0: u32 = 0,
+};
+
+pub const LoopCdArgs = extern struct {
+    final: u64,
+    ref: u64,
+    out: u64,
+    rs: u32,
+    d: u32,
+    pad0: u32 = 0,
+    omega: f32,
+};
+
+pub const LoopReduceAddArgs = extern struct {
+    base: u64,
+    delta0: u64,
+    delta1: u64,
+    out: u64,
+    count: u64,
+};
+
+pub const loop_max_d = 5120; // TF_DS_CARD_LOOP_MAX_D: the model's hidden width, the most an entry kernel takes
+
+fn loopAddr(v: u64) bool {
+    return v != 0 and v % 4 == 0;
+}
+
+pub fn loopLoraAOk(a: *const LoopLoraAArgs) bool {
+    return loopAddr(a.x) and loopAddr(a.a) and loopAddr(a.t) and a.k > 0 and (a.c == 16 or a.c == 32) and
+        a.r > 0 and a.g > 0 and a.g <= 65535 and a.x_kind <= 1 and a.a_kind <= 2;
+}
+
+pub fn loopLoraBOk(a: *const LoopLoraBArgs) bool {
+    return loopAddr(a.t) and loopAddr(a.b) and loopAddr(a.out) and a.n > 0 and a.r > 0 and a.g > 0 and
+        a.g <= 65535 and a.t_ld >= 16 and a.out_kind <= 2 and a.b_kind <= 1;
+}
+
+pub fn loopEntryMidOk(a: *const LoopEntryMidArgs) bool {
+    return loopAddr(a.anchor) and loopAddr(a.s) and loopAddr(a.a) and loopAddr(a.mid) and loopAddr(a.stat) and
+        a.rs > 0 and a.d > 0 and a.d <= loop_max_d;
+}
+
+pub fn loopEntryOutOk(a: *const LoopEntryOutArgs) bool {
+    return loopAddr(a.anchor) and loopAddr(a.s) and loopAddr(a.stat) and loopAddr(a.mid) and loopAddr(a.b) and
+        loopAddr(a.gs) and loopAddr(a.gm) and loopAddr(a.out) and a.r > 0 and a.hc > 0 and a.d > 0 and a.d <= loop_max_d and
+        a.out != a.anchor and a.out != a.s;
+}
+
+pub fn loopCdOk(a: *const LoopCdArgs) bool {
+    return loopAddr(a.final) and loopAddr(a.ref) and loopAddr(a.out) and a.rs > 0 and a.d > 0 and a.d <= loop_max_d and
+        a.out != a.ref;
+}
+
+pub fn loopReduceAddOk(a: *const LoopReduceAddArgs) bool {
+    return loopAddr(a.base) and loopAddr(a.delta0) and loopAddr(a.delta1) and loopAddr(a.out) and a.count > 0;
+}
+
+pub fn loopLoraAGrid(a: *const LoopLoraAArgs) struct { x: u32, y: u32, z: u32 } {
+    return .{ .x = (a.r + 3) / 4, .y = a.g, .z = a.c / 2 };
+}
+
+pub fn loopLoraBGrid(a: *const LoopLoraBArgs) struct { x: u32, y: u32, z: u32 } {
+    return .{ .x = (a.n + 255) / 256, .y = (a.r + 7) / 8, .z = a.g };
+}
+
+pub fn loopEntryOutGrid(a: *const LoopEntryOutArgs) struct { x: u32, y: u32, z: u32 } {
+    return .{ .x = a.r * a.hc, .y = (a.d + 255) / 256, .z = 1 };
+}
+
+pub fn loopReduceAddGrid(a: *const LoopReduceAddArgs) u32 {
+    const g = (a.count + 255) / 256;
+    return @intCast(if (g > 65535) 65535 else g);
 }

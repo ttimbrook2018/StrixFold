@@ -17,6 +17,8 @@ pub const Kernel = types.Kernel;
 pub const Kernels = types.Kernels;
 pub const Glue = types.Glue;
 pub const Group = types.Group;
+pub const Adapt = types.Adapt;
+pub const Lora = types.Lora;
 pub const Own = types.Own;
 pub const Status = types.Status;
 pub const poolOf = types.poolOf;
@@ -56,6 +58,10 @@ pub const Sched = struct {
     last: [slab.max_groups]u64 = @splat(0),
     /// Where queue is, for the message of a refused or failed launch.
     where: struct { kernel: Kernel = .poll, step: usize = 0, layer: usize = 0, group: usize = 0 } = .{},
+    /// The R5-A adapter on the card (the entry and the per-layer LoRA) and the loop scratch;
+    /// null: the stock or zero schedule (no adapter).
+    adapt: ?Adapt = null,
+    cd_omega: f32 = 0,
 
     pub const Error = cuda.Error || error{ CardRefused, BadRound };
 
@@ -240,6 +246,34 @@ pub const Sched = struct {
         try s.linears(k, R, &.{.{ .w = w, .xh = a.xeg, .ldx = slab.engram_k, .y = a.yeg, .ldy = 5 * D, .dt = .bf16 }});
     }
 
+    /// The R5-A LoRA for (l, pass), when the loop schedule and adapter are active (core pass 1 + coda).
+    fn layerLora(s: *const Sched, d: *const Desc, l: usize, pass: u8) ?*const Lora {
+        if (d.loop == 0) return null;
+        if (!((pass == 1 and l < slab.pass_core0 + slab.pass_layers) or (pass == 0 and l >= slab.pass_core0 + slab.pass_layers))) return null;
+        const ad = &(s.adapt orelse return null);
+        return if (ad.layers[l]) |*lo| lo else null;
+    }
+
+    /// R5-A LoRA A step: t = x @ A^T (the fp32 decode path, x_kind 0 bf16, a_kind 2 f32_t).
+    fn loraA(s: *Sched, k: usize, t: u64, x: u64, ldx: u64, kk: u32, a_addr: u64, c: u32, rows: u32, g: u32, x_gstride: u64, a_gstride: u64) Error!void {
+        const la = glue.LoopLoraAArgs{ .x = x, .a = a_addr, .t = t, .ldx = ldx, .x_gstride = x_gstride, .a_gstride = a_gstride, .k = kk, .c = c, .r = rows, .g = g, .x_kind = 0, .a_kind = 2 };
+        if (!glue.loopLoraAOk(&la)) return s.refuse(.loop_lora_a);
+        try s.go(.loop_lora_a, k, .{ .x = @intCast((rows + 3) / 4), .y = g, .z = c / 2 }, glue.link_block, 0, .{la});
+    }
+
+    /// R5-A LoRA B step: out += scale * (t @ B) (the fp32 decode path, b_kind 0, scale 2.0).
+    fn loraB(s: *Sched, k: usize, t: u64, t_ld: u32, b: u64, out: u64, ldo: u64, n: u32, out_kind: u32, rows: u32, g: u32, t_gstride: u64, b_gstride: u64, o_gstride: u64) Error!void {
+        const lb = glue.LoopLoraBArgs{ .t = t, .b = b, .out = out, .t_gstride = t_gstride, .b_gstride = b_gstride, .o_gstride = o_gstride, .ldo = ldo, .t_ld = t_ld, .n = n, .r = rows, .g = g, .out_kind = out_kind, .b_kind = 0, .scale = 2.0 };
+        if (!glue.loopLoraBOk(&lb)) return s.refuse(.loop_lora_b);
+        try s.go(.loop_lora_b, k, .{ .x = @intCast((n + 255) / 256), .y = @intCast((rows + 7) / 8), .z = g }, glue.link_block, 0, .{lb});
+    }
+
+    /// One single-output projection's R5-A LoRA: lora_a then lora_b.
+    fn loraProj(s: *Sched, k: usize, t: u64, x: u64, ldx: u64, kk: u32, a_addr: u64, c: u32, b: u64, out: u64, ldo: u64, n: u32, out_kind: u32, rows: u32, g: u32, x_gstride: u64, a_gstride: u64, t_gstride: u64, b_gstride: u64, o_gstride: u64) Error!void {
+        try s.loraA(k, t, x, ldx, kk, a_addr, c, rows, g, x_gstride, a_gstride);
+        try s.loraB(k, t, if (c == 32) 32 else 16, b, out, ldo, n, out_kind, rows, g, t_gstride, b_gstride, o_gstride);
+    }
+
     fn layer(s: *Sched, d: *const Desc, k: usize, l: usize, si: usize, pass: u8, turn: bool, cur: *u64) Error!void {
         const w = &s.w.layers[l];
         const a = &s.grp[k];
@@ -252,23 +286,59 @@ pub const Sched = struct {
         const sin = s.st.sin[@intFromBool(pool != null)];
         const source = pool != null and slab.pool_layers[pool.?] == l;
         const two = d.groups > 1;
+        const lo = s.layerLora(d, l, pass);
         // the loop's ring: pass 0 the window ring, pass 1 the pass-1 ring (the core only)
         const ring = if (pass == 1) s.st.pass_ring[l - slab.pass_core0] else s.st.ring[l];
-        // the loop turn: stash (pass 0) or restore (pass 1) the group's residual at the core's entry
+        // the loop turn: stash (pass 0) or restore/enter (pass 1) the group's residual + pre-mix at the core's entry
         if (turn) {
-            const bytes: u64 = @as(u64, d.count[k]) * D * 2;
+            // the pending post (the previous layer's MLP gather) applies to the residual first, as the HIP's turn does
+            var hp = glue.HcArgs{ .np = 2, .g = .{ a.G, a.G + rd * 4, 0, 0 }, .x = cur.*, .xo = cur.*, .post = a.post, .comb = a.comb, .rows = R };
+            if (!glue.hcOk(&hp)) return s.refuse(.hc_post);
+            try s.go(.hc_post, k, .{ .x = glue.hcRowGrid(R) }, glue.mix_block, 0, .{hp});
+            const h_bytes: u64 = @as(u64, d.count[k]) * 4 * D * 2;
+            const pre_bytes: u64 = @as(u64, d.count[k]) * 4 * 4;
             const st = s.streams[k];
             if (pass == 0) {
-                try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(s.st.anchor[k], cur.*, bytes, st.handle), "cuMemcpyDtoDAsync");
+                // the whole [rows, hc, D] residual and [rows, hc] pre-mix (matching round.zig's anchor_h / anchor_pre)
+                try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(s.st.anchor[k], cur.*, h_bytes, st.handle), "cuMemcpyDtoDAsync");
+                try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(s.st.anchor_pre[k], a.pre[0], pre_bytes, st.handle), "cuMemcpyDtoDAsync");
             } else {
-                try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(cur.*, s.st.anchor[k], bytes, st.handle), "cuMemcpyDtoDAsync");
+                try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(a.pre[0], s.st.anchor_pre[k], pre_bytes, st.handle), "cuMemcpyDtoDAsync");
+                if (s.adapt) |ad| {
+                    // the R5-A entry transform: the anchor + the current residual -> the new residual
+                    const rows = d.count[k];
+                    const rs = rows * 4;
+                    const out = a.other(cur.*);
+                    var m = glue.LoopEntryMidArgs{ .anchor = s.st.anchor[k], .s = cur.*, .a = ad.entry.a, .mid = ad.mid[k], .stat = ad.stat[k], .rs = @intCast(rs), .d = D };
+                    if (!glue.loopEntryMidOk(&m)) return s.refuse(.loop_entry_mid);
+                    try s.go(.loop_entry_mid, k, .{ .x = @intCast(rs) }, glue.entry_block, 0, .{m});
+                    var o = glue.LoopEntryOutArgs{ .anchor = s.st.anchor[k], .s = cur.*, .stat = ad.stat[k], .mid = ad.mid[k], .b = ad.entry.b, .gs = ad.entry.gs, .gm = ad.entry.gm, .out = out, .r = @intCast(rows), .hc = 4, .d = D };
+                    if (!glue.loopEntryOutOk(&o)) return s.refuse(.loop_entry_out);
+                    try s.go(.loop_entry_out, k, .{ .x = @intCast(rs), .y = @intCast((D + 255) / 256) }, glue.link_block, 0, .{o});
+                    if (s.cd_omega != 0) {
+                        try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(s.st.anchor[k], cur.*, h_bytes, st.handle), "cuMemcpyDtoDAsync");
+                    }
+                    cur.* = out;
+                } else {
+                    try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(cur.*, s.st.anchor[k], h_bytes, st.handle), "cuMemcpyDtoDAsync");
+                }
             }
         }
 
+        const cd_coda = d.loop != 0 and pass == 0 and l == slab.pass_core0 + slab.pass_layers and s.adapt != null and s.cd_omega != 0;
+        if (cd_coda) {
+            var hp = glue.HcArgs{ .np = 2, .g = .{ a.G, a.G + rd * 4, 0, 0 }, .x = cur.*, .xo = cur.*, .post = a.post, .comb = a.comb, .rows = R };
+            if (!glue.hcOk(&hp)) return s.refuse(.hc_post);
+            try s.go(.hc_post, k, .{ .x = glue.hcRowGrid(R) }, glue.mix_block, 0, .{hp});
+            const cd: glue.LoopCdArgs = .{ .final = cur.*, .ref = s.st.anchor[k], .out = cur.*, .rs = d.count[k] * 4, .d = D, .omega = s.cd_omega };
+            if (!glue.loopCdOk(&cd)) return s.refuse(.loop_cd);
+            try s.go(.loop_cd, k, .{ .x = cd.rs }, glue.entry_block, 0, .{cd});
+        }
+
         // the attention site: the pending post, collapse, norm, rotations and the next coefficients
-        var post = l > 0;
+        var post = l > 0 and !turn and !cd_coda;
         if (d.engram != 0 and w.eng.T != 0) {
-            const e: glue.EngramArgs = .{ .h = cur.*, .out = cur.*, .kv = a.yeg, .qk = w.qk, .g = .{ a.G, a.G + rd * 4, 0, 0 }, .post = a.post, .comb = a.comb, .eps = eps, .rows = R, .np = 2 };
+            const e: glue.EngramArgs = .{ .h = cur.*, .out = cur.*, .kv = a.yeg, .qk = w.qk, .g = .{ a.G, a.G + rd * 4, 0, 0 }, .post = a.post, .comb = a.comb, .eps = eps, .rows = R, .np = if (post) 2 else 0 };
             if (!glue.engramOk(&e)) return s.refuse(.engram_gate);
             try s.go(.engram_gate, k, .{ .x = @intCast(R) }, glue.mix_block, 0, .{e});
             post = false;
@@ -313,6 +383,12 @@ pub const Sched = struct {
             }
             try s.linears(k, R, v[0..n]);
         }
+        if (lo) |lp| {
+            const ad = &s.adapt.?;
+            try s.loraA(k, ad.t[k], a.xA, D, D, lp.in_a, 32, @intCast(R), 1, 0, 0);
+            try s.loraB(k, ad.t[k], 32, lp.wq_a_b, a.qa, 1280, 1280, 0, @intCast(R), 1, 0, 0, 0);
+            try s.loraB(k, ad.t[k] + 64, 32, lp.wkv_b, a.ykv, 512, 512, 0, @intCast(R), 1, 0, 0, 0);
+        }
         if (two and k > 0 and s.broken != .no_wait) try g.wait(s.stored[l]);
         const index = w.iwqb.T != 0;
         const keys: usize = if (ratio != 0) d.bucket / ratio else 0;
@@ -347,10 +423,17 @@ pub const Sched = struct {
         if (two and k == 0 and !early) try s.stored[l].record(g.*);
         {
             const v = [_]Item{
-                .{ .w = &w.wqb, .xh = a.xq, .ldx = 1280, .y = a.q, .ldy = heads * 512, .dt = .bf16, .cos = cos, .sin = sin },
+                .{ .w = &w.wqb, .xh = a.xq, .ldx = 1280, .y = a.q, .ldy = heads * 512, .dt = .bf16, .cos = if (lo != null) 0 else cos, .sin = if (lo != null) 0 else sin },
                 .{ .w = &w.iwqb, .xh = a.xiq, .ldx = 1280, .y = a.iq, .ldy = 4096, .dt = .bf16 },
             };
             try s.linears(k, R, v[0..if (query) 2 else 1]);
+        }
+        if (lo) |lp| {
+            const ad = &s.adapt.?;
+            try s.loraProj(k, ad.t[k], a.qr, 1280, 1280, lp.wq_b_a, 16, lp.wq_b_b, a.q, heads * 512, heads * 512, 0, @intCast(R), 1, 0, 0, 0, 0, 0);
+            const rh: glue.RopeHeadsArgs = .{ .x = a.q, .cos = cos, .sin = sin, .pos = a.gl("pos"), .rows = R, .h = heads, .hd = 512, .rd = 64, .flags = 0 };
+            if (!glue.ropeHeadsOk(&rh)) return s.refuse(.rope_heads);
+            try s.goGrid(.rope_heads, k, glue.ropeHeadsGrid(R, heads, 64), .{rh});
         }
         if (all) {
             const n: i32 = @intCast(keys);
@@ -371,7 +454,18 @@ pub const Sched = struct {
             try s.goGrid(.attn_score, k, glue.attnScoreGrid(R, heads, t.n_idx), .{t});
             try s.goGrid(.attn_value, k, glue.attnValueGrid(R, heads), .{t});
         }
-        {
+        if (lo) |lp| {
+            const ad = &s.adapt.?;
+            var v: [8]Item = undefined;
+            for (&w.woa, 0..) |*wo, i| {
+                v[i] = .{ .w = wo, .xh = a.xo + i * d.count[k] * 8192, .ldx = 4096, .y = a.u + i * 2048, .ldy = 8192, .dt = .bf16 };
+            }
+            try s.linears(k, R, &v);
+            try s.loraProj(k, ad.t[k], a.o, 32768, 4096, lp.wo_a_a, 16, lp.wo_a_b, a.u, 8192, 1024, 0, @intCast(R), 8, 4096, 65536, @as(u64, @intCast(R)) * 16, 16384, 1024);
+            try s.rotate(k, R, a.u, .bf16, &w.wob, a.xb);
+            try s.linears(k, R, &.{.{ .w = &w.wob, .xh = a.xb, .ldx = 8192, .y = a.at, .ldy = D, .dt = .f32 }});
+            try s.loraProj(k, ad.t[k], a.u, 8192, 8192, lp.wo_b_a, 16, lp.wo_b_b, a.at, D, D, 1, @intCast(R), 1, 0, 0, 0, 0, 0);
+        } else {
             var p: glue.PairArgs = .{};
             var grid: i32 = 0;
             var z = a.Z;
@@ -423,10 +517,23 @@ pub const Sched = struct {
             .{ .w = &w.w1, .xh = a.xs, .ldx = D, .y = a.g, .ldy = 2304, .dt = .f32 },
             .{ .w = &w.w3, .xh = a.xs + rd * 2, .ldx = D, .y = a.uu, .ldy = 2304, .dt = .f32 },
         });
-        const m: glue.SwigluArgs = .{ .g = a.g, .u = a.uu, .suh = w.w2.suh, .h = a.xd, .ld = 2304, .ldh = 2304, .width = 2304, .rows = R, .limit = 10 };
-        if (!glue.swigluOk(&m)) return s.refuse(.swiglu_rot);
-        try s.go(.swiglu_rot, k, .{ .x = glue.swigluGrid(R, 2304) }, glue.swiglu_block, 0, .{m});
-        try s.linears(k, R, &.{.{ .w = &w.w2, .xh = a.xd, .ldx = 2304, .y = a.G + rd * 4, .ldy = D, .dt = .f32 }});
+        if (lo) |lp| {
+            const ad = &s.adapt.?;
+            try s.loraA(k, ad.t[k], a.xF, D, D, lp.sh_a, 32, @intCast(R), 1, 0, 0);
+            try s.loraB(k, ad.t[k], 32, lp.w1_b, a.g, 2304, 2304, 1, @intCast(R), 1, 0, 0, 0);
+            try s.loraB(k, ad.t[k] + 64, 32, lp.w3_b, a.uu, 2304, 2304, 1, @intCast(R), 1, 0, 0, 0);
+            const m: glue.SwigluArgs = .{ .g = a.g, .u = a.uu, .suh = w.w2.suh, .h = ad.out[k], .ld = 2304, .ldh = 2304, .width = 2304, .rows = R, .limit = 10 };
+            if (!glue.swigluOk(&m)) return s.refuse(.swiglu);
+            try s.go(.swiglu, k, .{ .x = glue.swigluPlainGrid(R, 2304) }, glue.swiglu_block, 0, .{m});
+            try s.rotate(k, R, ad.out[k], .bf16, &w.w2, a.xd);
+            try s.linears(k, R, &.{.{ .w = &w.w2, .xh = a.xd, .ldx = 2304, .y = a.G + rd * 4, .ldy = D, .dt = .f32 }});
+            try s.loraProj(k, ad.t[k], ad.out[k], 2304, 2304, lp.w2_a, 16, lp.w2_b, a.G + rd * 4, D, D, 1, @intCast(R), 1, 0, 0, 0, 0, 0);
+        } else {
+            const m: glue.SwigluArgs = .{ .g = a.g, .u = a.uu, .suh = w.w2.suh, .h = a.xd, .ld = 2304, .ldh = 2304, .width = 2304, .rows = R, .limit = 10 };
+            if (!glue.swigluOk(&m)) return s.refuse(.swiglu_rot);
+            try s.go(.swiglu_rot, k, .{ .x = glue.swigluGrid(R, 2304) }, glue.swiglu_block, 0, .{m});
+            try s.linears(k, R, &.{.{ .w = &w.w2, .xh = a.xd, .ldx = 2304, .y = a.G + rd * 4, .ldy = D, .dt = .f32 }});
+        }
     }
 
     /// An index layer's 512 ids a row, chosen among its pool's `keys` scanned rows by their scores.

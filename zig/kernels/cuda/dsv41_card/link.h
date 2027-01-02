@@ -10,7 +10,7 @@
 #define TF_DS_CARD_WAIT_NS_MAX 600000000000ull // a wait's limit at most: 10 min
 #define TF_DS_CARD_PUBLISH_CHUNK 131072 // bytes a block of publish at most: a layer's x is one block
 #define TF_DS_CARD_SPANS_CHUNK 16384 // bytes a block of spans
-#define TF_DS_CARD_SPANS_MAX 46      // an image: 40 rings, 3 x 2 raw stores
+#define TF_DS_CARD_SPANS_MAX 58      // an image: 40 rings, 12 pass-1 rings, 3 x 2 raw stores
 
 // the state's shapes
 #define TF_DS_CARD_RING_BYTES (144 * 512 * 2)
@@ -19,6 +19,8 @@
 #define TF_DS_CARD_POOL_LAYERS 4 // 2, 8, 14 of ratio 2, 20 of ratio 1
 #define TF_DS_CARD_POOL_PLANES 4 // codes, scales, index keys, index scales
 #define TF_DS_CARD_IMAGE_BYTES (40 * TF_DS_CARD_RING_BYTES + 2 * TF_DS_CARD_RAW_LAYERS * TF_DS_CARD_RAW_BYTES)
+#define TF_DS_CARD_PASS_LAYERS 12 // the loop schedule's pass-1 rings (the core 24..35), after the 40
+#define TF_DS_CARD_IMAGE_BYTES_PASS (TF_DS_CARD_IMAGE_BYTES + TF_DS_CARD_PASS_LAYERS * TF_DS_CARD_RING_BYTES)
 #define TF_DS_CARD_PIECE_POSITIONS 8192
 
 typedef struct {
@@ -55,12 +57,13 @@ typedef struct {
 typedef struct {
     uint64_t n;
     tf_ds_card_span s[TF_DS_CARD_SPANS_MAX];
-} tf_ds_card_spans_args; // 1112 B
+} tf_ds_card_spans_args; // 1400 B
 
 #if defined(__cplusplus)
 static_assert(sizeof(tf_ds_card_link_state) == TF_DS_CARD_LINK_STATE_BYTES && sizeof(tf_ds_card_poll_args) == 56 && sizeof(tf_ds_card_publish_args) == 80 &&
-              sizeof(tf_ds_card_spans_args) == 1112, "link args");
+              sizeof(tf_ds_card_spans_args) == 1400, "link args");
 static_assert(TF_DS_CARD_IMAGE_BYTES == 6684672 && TF_DS_CARD_IMAGE_BYTES <= TF_DS_CARD_STATE_STEP, "a slot's image fits a staging buffer");
+static_assert(TF_DS_CARD_IMAGE_BYTES_PASS == 8454144 && TF_DS_CARD_IMAGE_BYTES_PASS <= TF_DS_CARD_STATE_STEP, "a loop slot's image fits a staging buffer");
 #endif
 
 // launch geometry: grid.x
@@ -109,7 +112,7 @@ TF_DS_CARD_SLAB_FN int tf_ds_card_spans_ok(const tf_ds_card_spans_args* a) {
 
 // Whether the slab has a place for them. Where it has none a builder's result is all zero, which the `_ok`s refuse
 TF_DS_CARD_SLAB_FN int tf_ds_card_link_rows_ok(uint32_t g, uint32_t l, uint32_t start, uint32_t R) {
-    return g < TF_DS_CARD_GROUPS && l < TF_DS_CARD_LAYERS && R >= 1 && R <= TF_DS_CARD_GROUP_ROWS && start <= TF_DS_CARD_ROWS - R;
+    return g < TF_DS_CARD_GROUPS && l < TF_DS_CARD_MAX_STEPS && R >= 1 && R <= TF_DS_CARD_GROUP_ROWS && start <= TF_DS_CARD_ROWS - R;
 }
 
 // the routed sum of layer l: dst fp32 [R, 5120]
@@ -177,13 +180,16 @@ TF_DS_CARD_SLAB_FN void tf_ds_card_spans_put(tf_ds_card_spans_args* a, int to_ca
     tf_ds_card_span* s = &a->s[a->n++];
     s->dst = to_card ? card : staging; s->src = to_card ? staging : card; s->bytes = bytes;
 }
-// a slot's image in Model.snapCopy's order; ring[40], raw[6] (raw kv and score of layers 2, 8, 14): slot 0's addresses
-TF_DS_CARD_SLAB_FN tf_ds_card_spans_args tf_ds_card_spans_image(uint64_t slab, uint32_t buf, int to_card, uint32_t slot, const uint64_t* ring, const uint64_t* raw) {
+// a slot's image in Model.snapCopy's order; ring[40], pass[12] (the loop's pass-1 rings, npass of them: 0 or 12),
+// raw[6] (raw kv and score of layers 2, 8, 14): slot 0's addresses. More than TF_DS_CARD_PASS_LAYERS: all zero.
+TF_DS_CARD_SLAB_FN tf_ds_card_spans_args tf_ds_card_spans_image(uint64_t slab, uint32_t buf, int to_card, uint32_t slot, const uint64_t* ring, const uint64_t* pass, uint32_t npass, const uint64_t* raw) {
     tf_ds_card_spans_args a;
     uint64_t at = slab + TF_DS_CARD_STATE_OFF + (uint64_t)buf * TF_DS_CARD_STATE_STEP;
     int i;
     memset(&a, 0, sizeof a);
+    if (npass > TF_DS_CARD_PASS_LAYERS) return a;
     for (i = 0; i < 40; ++i, at += TF_DS_CARD_RING_BYTES) tf_ds_card_spans_put(&a, to_card, ring[i] + (uint64_t)slot * TF_DS_CARD_RING_BYTES, at, TF_DS_CARD_RING_BYTES);
+    for (i = 0; i < (int)npass; ++i, at += TF_DS_CARD_RING_BYTES) tf_ds_card_spans_put(&a, to_card, pass[i] + (uint64_t)slot * TF_DS_CARD_RING_BYTES, at, TF_DS_CARD_RING_BYTES);
     for (i = 0; i < 2 * TF_DS_CARD_RAW_LAYERS; ++i, at += TF_DS_CARD_RAW_BYTES) tf_ds_card_spans_put(&a, to_card, raw[i] + (uint64_t)slot * TF_DS_CARD_RAW_BYTES, at, TF_DS_CARD_RAW_BYTES);
     return a;
 }

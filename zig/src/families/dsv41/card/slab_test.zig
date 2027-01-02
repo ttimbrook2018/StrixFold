@@ -19,6 +19,7 @@ test "the C header's values are slab.zig's, every one" {
         .{ C.TF_DS_CARD_SLAB_MAGIC, slab.magic },          .{ C.TF_DS_CARD_SLAB_VERSION, slab.version },
         .{ C.TF_DS_CARD_ROWS, slab.max_rows },             .{ C.TF_DS_CARD_GROUPS, slab.max_groups },
         .{ C.TF_DS_CARD_GROUP_ROWS, slab.max_group_rows }, .{ C.TF_DS_CARD_LAYERS, slab.layers },
+        .{ C.TF_DS_CARD_MAX_STEPS, slab.max_steps },
         .{ C.TF_DS_CARD_D, slab.hidden },                  .{ C.TF_DS_CARD_SLOTS, slab.slots },
         .{ C.TF_DS_CARD_TAPS, slab.taps },                 .{ C.TF_DS_CARD_ENGRAM_LAYERS, slab.engram_layers },
         .{ C.TF_DS_CARD_ENGRAM_K, slab.engram_k },         .{ C.TF_DS_CARD_VOCAB, slab.vocab },
@@ -68,7 +69,7 @@ test "the C structs and functions are slab.zig's" {
     try sameFields(slab.Head, C.tf_ds_card_slab_head);
     try sameFields(slab.FaultLine, C.tf_ds_card_slab_fault);
     try sameFields(slab.Desc, C.tf_ds_card_slab_desc);
-    const f: slab.Fault = .{ .why = .timeout, .at = .r1, .group = 1, .layer = 39 };
+    const f: slab.Fault = .{ .why = .timeout, .at = .r1, .group = 1, .step = 39 };
     try t.expectEqual(C.tf_ds_card_fault(1, 3, 1, 39), @as(u32, @bitCast(f)));
     for ([_][2]u32{ .{ 0, 1 }, .{ 1, 1 }, .{ 0xffffffff, 0 }, .{ 0, 0xffffffff }, .{ 5, 0x80000005 }, .{ 0x7fffffff, 0x80000000 } }) |p|
         try t.expectEqual(C.tf_ds_card_reached(p[0], p[1]) != 0, slab.reached(p[0], p[1]));
@@ -204,7 +205,7 @@ test "faults: a line a writer, the first of a writer stays" {
     defer s.unmap();
     s.init(0, 1000);
     try t.expect(!s.failed() and s.fault(.link) == null);
-    const f: slab.Fault = .{ .why = .peer, .at = .r1, .group = 1, .layer = 12 };
+    const f: slab.Fault = .{ .why = .peer, .at = .r1, .group = 1, .step = 12 };
     s.fail(.link, f);
     s.fail(.link, .{ .why = .closed });
     s.fail(.host, .{ .why = .driver });
@@ -217,7 +218,11 @@ test "faults: a line a writer, the first of a writer stays" {
 
 test "the state's bytes: a slot image and a piece of pool rows fit a staging buffer" {
     try t.expectEqual(@as(usize, 6_684_672), slab.image_bytes);
+    try t.expectEqual(@as(usize, 8_454_144), slab.image_bytes_pass);
+    try t.expectEqual(@as(usize, 6_684_672), slab.imageBytes(0));
+    try t.expectEqual(@as(usize, 8_454_144), slab.imageBytes(slab.pass_layers));
     try t.expect(slab.image_bytes <= slab.state_step);
+    try t.expect(slab.image_bytes_pass <= slab.state_step);
     var sp: [slab.pool_spans]slab.PoolSpan = undefined;
     const n = try slab.poolSpans(2048, 0, slab.piece_positions, &sp);
     try t.expectEqual(@as(usize, 890 * slab.piece_positions), n);

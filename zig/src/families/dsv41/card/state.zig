@@ -13,7 +13,7 @@ const Move = api.state.Move;
 
 comptime {
     api.same(@This(), api.state);
-    std.debug.assert(slab.state_bufs == 2 and slab.state_step >= slab.image_bytes);
+    std.debug.assert(slab.state_bufs == 2 and slab.state_step >= slab.image_bytes_pass);
 }
 
 // ---- who owns a slot (both ranks, at the same frames) ----
@@ -29,7 +29,7 @@ fn cardOwns(s: *Side, slot: usize, base: usize, to: usize) void {
 }
 
 /// Both ranks, after describe and before publish: every stream of the round that HIP still owns goes to the card.
-pub fn beforeRound(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, d: *const slab.Desc) anyerror!void {
+pub fn beforeRound(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, d: *const slab.Desc, pass_rings: []const u64) anyerror!void {
     for ([_]bool{ false, true }) |move| for (0..d.rows) |i| {
         if (i > 0 and d.slot[i] == d.slot[i - 1]) continue; // (a window's rows lie together)
         const slot = std.math.cast(usize, d.slot[i]) orelse return error.BadRound;
@@ -41,36 +41,36 @@ pub fn beforeRound(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, 
             // a round that starts below what HIP was given would rewrite rows a kept state counts on
             if (have.base != base or start < have.hip_to) return error.BadRound;
         } else if (move) {
-            if (s.rank == 0) try toCard(s, e, cs, rings, slot, base, 0, start) else cardOwns(s, slot, base, start);
+            if (s.rank == 0) try toCard(s, e, cs, rings, slot, base, 0, start, pass_rings) else cardOwns(s, slot, base, start);
         }
     };
 }
 
 /// Both ranks, in snapSave after its frame, before Model.snapCopy: HIP's state of a card's slot current for [0, at).
-pub fn beforeSave(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, at: usize) anyerror!void {
+pub fn beforeSave(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, at: usize, pass_rings: []const u64) anyerror!void {
     if (slot >= s.slots.len) return error.BadSlot;
     const have = s.slots[slot];
     if (have.owner == .hip) return;
-    if (s.rank != 0) return follow(s, e, cs, rings, slot);
-    return toHip(s, e, cs, rings, slot, have.base, @min(have.hip_to, at & ~@as(usize, 1)), at);
+    if (s.rank != 0) return follow(s, e, cs, rings, slot, pass_rings);
+    return toHip(s, e, cs, rings, slot, have.base, @min(have.hip_to, at & ~@as(usize, 1)), at, pass_rings);
 }
 
 // ---- the moves ----
 
-pub fn toCard(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, base: usize, from: usize, to: usize) anyerror!void {
-    var x: Copy = .{ .s = s, .e = e, .cs = cs, .rings = rings, .m = .{ .slot = slot, .base = base, .from = from, .to = to } };
+pub fn toCard(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, base: usize, from: usize, to: usize, pass_rings: []const u64) anyerror!void {
+    var x: Copy = .{ .s = s, .e = e, .cs = cs, .rings = rings, .pass_rings = pass_rings, .m = .{ .slot = slot, .base = base, .from = from, .to = to } };
     x.out() catch |err| return x.gaveUp("to the card", err);
     cardOwns(s, slot, base, to);
 }
 
-pub fn toHip(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, base: usize, from: usize, to: usize) anyerror!void {
-    var x: Copy = .{ .s = s, .e = e, .cs = cs, .rings = rings, .m = .{ .slot = slot, .base = base, .from = from, .to = to } };
+pub fn toHip(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, base: usize, from: usize, to: usize, pass_rings: []const u64) anyerror!void {
+    var x: Copy = .{ .s = s, .e = e, .cs = cs, .rings = rings, .pass_rings = pass_rings, .m = .{ .slot = slot, .base = base, .from = from, .to = to } };
     x.back() catch |err| return x.gaveUp("back from the card", err);
     x.current();
 }
 
-pub fn follow(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize) anyerror!void {
-    var x: Copy = .{ .s = s, .e = e, .cs = cs, .rings = rings, .m = .{ .slot = slot, .base = 0, .from = 0, .to = 0 } };
+pub fn follow(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, pass_rings: []const u64) anyerror!void {
+    var x: Copy = .{ .s = s, .e = e, .cs = cs, .rings = rings, .pass_rings = pass_rings, .m = .{ .slot = slot, .base = 0, .from = 0, .to = 0 } };
     x.take(slot) catch |err| return x.gaveUp("from rank 0", err);
     x.current();
 }
@@ -84,6 +84,7 @@ const Copy = struct {
     e: *const prompt.Engine,
     cs: *const prompt.Caches,
     rings: []const u64,
+    pass_rings: []const u64 = &.{},
     m: Move,
     i: usize = 0, // the piece in hand (the log line's)
 
@@ -143,6 +144,8 @@ const Copy = struct {
         if (m.base > x.cs.cap or m.to > x.cs.cap - m.base) return error.BadMove;
         // the engine's shapes are the slab's (a wrong one would shift every row after it)
         if (x.rings.len != slab.layers or x.e.ringBytes() != slab.ring_bytes) return error.BadShape;
+        // the pass-1 rings: none (a stock image) or the whole core (the loop's); the card's flag must agree
+        if (x.pass_rings.len != 0 and x.pass_rings.len != slab.pass_layers) return error.BadShape;
         for (x.cs.comp_codes[0..slab.layers], x.cs.idx_codes[0..slab.layers], x.cs.raw_kv[0..slab.layers], 0..) |c, k, r, l| {
             const p = std.mem.indexOfScalar(u8, &slab.pool_layers, @intCast(l));
             const pair = if (p) |j| slab.pool_ratio[j] == 2 else false;
@@ -177,9 +180,14 @@ const Copy = struct {
         return x.s.mem.mem[slab.state_off + (i % slab.state_bufs) * slab.state_step ..][0..slab.state_step];
     }
 
+    /// The image's bytes: the stock layout, or the loop's with its pass-1 rings (check enforces 0 or all).
+    fn imageLen(x: *const Copy) usize {
+        return slab.imageBytes(x.pass_rings.len);
+    }
+
     /// The bytes of piece i in its buffer.
     fn bytes(x: *const Copy, i: usize) ![]u8 {
-        if (i == 0) return x.staging(i)[0..slab.image_bytes];
+        if (i == 0) return x.staging(i)[0..x.imageLen()];
         const p = x.span(i);
         var sp: [slab.pool_spans]slab.PoolSpan = undefined;
         return x.staging(i)[0..try slab.poolSpans(x.m.base, p[0], p[1], &sp)];
@@ -211,6 +219,10 @@ const Copy = struct {
             try x.copy(way, r + x.m.slot * slab.ring_bytes, buf[at..][0..slab.ring_bytes]);
             at += slab.ring_bytes;
         }
+        for (x.pass_rings) |r| {
+            try x.copy(way, r + x.m.slot * slab.ring_bytes, buf[at..][0..slab.ring_bytes]);
+            at += slab.ring_bytes;
+        }
         for (slab.pool_layers, slab.pool_ratio) |l, ratio| {
             if (ratio != 2) continue;
             for ([_]u64{ x.cs.raw_kv[l], x.cs.raw_score[l] }) |p| {
@@ -218,7 +230,7 @@ const Copy = struct {
                 at += slab.raw_bytes;
             }
         }
-        std.debug.assert(at == slab.image_bytes);
+        std.debug.assert(at == x.imageLen());
     }
 
     /// Both are the driver's copies for pinned host memory, which the registered slab is.

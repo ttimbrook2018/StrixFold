@@ -236,7 +236,7 @@ const Play = struct {
                 std.Thread.yield() catch {};
                 continue;
             };
-            m.s.fail(by, .{ .why = why, .at = r.at(), .group = @intCast(part), .layer = @intCast(layer) });
+            m.s.fail(by, .{ .why = why, .at = r.at(), .group = @intCast(part), .step = @intCast(layer) });
             return false;
         }
         return true;
@@ -409,7 +409,7 @@ test "a fault of one slab ends the other's waits, and says where it came from" {
     defer d.unmap();
     d.init(1, 1000);
     try t.expect(!fill.carry(f.s, d) and !fill.carry(d, f.s) and !d.failed());
-    f.s.fail(.igpu, .{ .why = .timeout, .at = Region.xf.at(), .group = 2, .layer = 9 });
+    f.s.fail(.igpu, .{ .why = .timeout, .at = Region.xf.at(), .group = 2, .step = 9 });
     try t.expect(fill.carry(f.s, d));
     try t.expectEqual(slab.Fault{ .why = .stopped, .at = Region.xf.at(), .group = 2, .step = 9 }, d.fault(.host).?);
     try t.expectEqualStrings("xf", fill.atName(d.fault(.host).?.at));

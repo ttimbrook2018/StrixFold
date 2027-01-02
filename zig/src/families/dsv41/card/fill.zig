@@ -97,12 +97,20 @@ pub const Join = struct {
     /// In Model.fillChunk's place, with its arguments and its result: the whole chunk, layers 20 to 39 on HIP included.
 
     /// pre_read orders the iGPUs' own Engram gathers, of which a card chunk has none.
-    pub fn run(j: *Join, m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, _: bool) !bool {
-        return j.runWith(Hip, m, seq, start, n, replay);
+    pub fn run(j: *Join, m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
+        return j.runLoop(m, seq, start, n, replay, pre_read, false);
+    }
+
+    pub fn runLoop(j: *Join, m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, _: bool, loop_on: bool) !bool {
+        return j.runWithLoop(Hip, m, seq, start, n, replay, loop_on);
     }
 
     /// H: the iGPU's steps and the state's moves (Hip; a test's recorder).
     pub fn runWith(j: *Join, comptime H: type, m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
+        return j.runWithLoop(H, m, seq, start, n, replay, false);
+    }
+
+    pub fn runWithLoop(j: *Join, comptime H: type, m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, loop_on: bool) !bool {
         const s = &j.side;
         // what can be refused, the same on both ranks; nothing has changed yet
         const base = m.caches.cap - m.view.cap; // (Caches.view)
@@ -120,10 +128,10 @@ pub const Join = struct {
         s.epoch +%= 1;
         c.epoch = s.epoch;
         s.mem.publish(c);
-        return j.published(H, m, eh, seq, &c) catch |err| return j.giveUp(m, err);
+        return j.published(H, m, eh, seq, &c, loop_on) catch |err| return j.giveUp(m, err);
     }
 
-    fn published(j: *Join, comptime H: type, m: *Model, eh: *prompt.EngramHost, seq: []const i32, c: *const Chunk) !bool {
+    fn published(j: *Join, comptime H: type, m: *Model, eh: *prompt.EngramHost, seq: []const i32, c: *const Chunk, loop_on: bool) !bool {
         const s = &j.side;
         var sh: prompt.Shared = .{};
         try s.link.begin(c);
@@ -166,9 +174,13 @@ pub const Join = struct {
         if (s.mem.s.failed()) return error.CollectiveFailed; // (the iGPU's own line: its kernels are done now)
         j.feed.next(m, eh, seq, c);
         if (!decoder) return false;
-        for (slab.layers..2 * slab.layers) |l| {
-            if (l > slab.layers) try H.attention(m, &sh, l, @intCast(c.replay));
-            try H.ffn(m, l);
+        if (loop_on and m.loop_resident != null and @hasDecl(H, "loopTail")) {
+            try H.loopTail(m, &sh, @intCast(c.replay));
+        } else {
+            for (slab.layers..2 * slab.layers) |l| {
+                if (l > slab.layers) try H.attention(m, &sh, l, @intCast(c.replay));
+                try H.ffn(m, l);
+            }
         }
         try H.head(m);
         return true;
@@ -309,6 +321,9 @@ const Hip = struct {
         try prompt.moe(e, ch, l);
         try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, l));
         prompt.endLayer(ch);
+    }
+    fn loopTail(m: *Model, sh: *prompt.Shared, floor: usize) !void {
+        return m.fillLoopTail(sh, floor);
     }
     fn head(m: *Model) !void {
         const e = &m.eng;

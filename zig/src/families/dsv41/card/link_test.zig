@@ -352,7 +352,7 @@ const Race = struct {
     var wrote: [4]bool = undefined;
     fn one(l: *Core, n: usize) void {
         while (!go.load(.acquire)) std.atomic.spinLoopHint();
-        wrote[n] = l.giveUp(n % 2, whys[n], .{ .kind = .x, .layer = @intCast(n) });
+        wrote[n] = l.giveUp(n % 2, whys[n], .{ .kind = .x, .step = @intCast(n) });
     }
     fn job(r: *Rank, l: *Core, mem: slab.Slab) !void {
         if (r.rank == 1) return;
@@ -378,12 +378,12 @@ test "threads that give up together: one writes the fault and may log it; a sock
         try b.result;
         try t.expectEqual(1, std.mem.count(bool, &Race.wrote, &.{true}));
         const n = std.mem.indexOfScalar(bool, &Race.wrote, true).?;
-        try t.expectEqual(n, a.fault.?.layer);
+        try t.expectEqual(n, a.fault.?.step);
         try t.expectEqual(if (a.seed == 2 and n >= 2) slab.Why.stopped else Race.whys[n], a.fault.?.why);
     }
 }
 
-const first_fault: slab.Fault = .{ .why = .data, .at = .engram, .group = 1, .layer = 9 };
+const first_fault: slab.Fault = .{ .why = .data, .at = .engram, .group = 1, .step = 9 };
 var host_fault: ?slab.Fault = null;
 
 /// Rank 0 raises nothing (seed 1), closes (2), has another writer's fault (3), or that and the link's line taken (4).

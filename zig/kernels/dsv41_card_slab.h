@@ -57,9 +57,9 @@
 
 // the state's staging: two buffers, filled and drained by host-ordered copies (no flags)
 #define TF_DS_CARD_STATE_OFF 0xA30000
-#define TF_DS_CARD_STATE_STEP 0x800000
+#define TF_DS_CARD_STATE_STEP 0x1000000
 #define TF_DS_CARD_STATE_BUFS 2
-#define TF_DS_CARD_SLAB_BYTES 0x1A30000
+#define TF_DS_CARD_SLAB_BYTES 0x2A30000
 
 // who gave up (a fault line's index + 1)
 #define TF_DS_CARD_BY_HOST 1

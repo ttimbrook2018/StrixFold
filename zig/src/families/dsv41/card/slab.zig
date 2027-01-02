@@ -66,7 +66,7 @@ pub const tok_off = taps_off + up(max_rows * taps_row, page); // tok, cand, logi
 pub const cand_off = tok_off + page;
 pub const logits_off = up(cand_off + max_rows * cand_stride, 0x10000);
 pub const state_off = up(logits_off + max_rows * logits_row, 0x10000); // a stream's state between HIP, card and link, between rounds
-pub const state_step = 8 << 20;
+pub const state_step = 16 << 20;
 pub const state_bufs = 2;
 pub const bytes = state_off + state_bufs * state_step;
 
@@ -264,11 +264,18 @@ pub const raw_rows = 64;
 pub const ring_bytes = ring_rows * head_dim * 2;
 pub const raw_bytes = raw_rows * head_dim * 4;
 /// The loop schedule's pass-1 rings: the core layers (24..35), each a window ring, per slot.
-/// (M0c: allocated and used by the turn/pass 1; the snapshot image is M5's design.)
+/// (M5: the slot image carries them, after the 40 rings; a stock image has none.)
 pub const pass_layers = 12;
 pub const pass_ring_bytes = ring_bytes;
 /// A slot image in Model.snapCopy's order: 40 rings, then raw kv and raw score of layers 2, 8 and 14.
 pub const image_bytes = layers * ring_bytes + 3 * 2 * raw_bytes;
+/// The same with the loop resident's pass-1 rings after the 40: a loop slot's image.
+pub const image_bytes_pass = image_bytes + pass_layers * ring_bytes;
+/// A slot image's bytes with `pass` pass-1 rings (0: the stock layout; slab.pass_layers: the loop's).
+pub fn imageBytes(pass: usize) usize {
+    std.debug.assert(pass == 0 or pass == pass_layers);
+    return image_bytes + pass * ring_bytes;
+}
 /// The loop schedule's core start (the pass-1 rings and the turn key off it).
 pub const pass_core0 = 24;
 /// The loop schedule's step -> layer map: steps 0..35 run layer = step (pass 0); 36..47 run

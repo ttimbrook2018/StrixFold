@@ -75,6 +75,9 @@ pub const CardOptions = struct {
     print: ?u64, // cache.fingerprint of rank 0's open cache, which the file must name; null: a test without the caches
     print1: ?u64 = null,
     engram: bool = true, // false: a test without the Engram layers' weights
+    adapter: ?[]const u8 = null, // the R5-A adapter dir (the loop schedule's r5a mode; null: stock/zero)
+    pass_rings: bool = false, // the slot image carries the loop resident's pass-1 rings (false: the stock image)
+    cd_omega: f32 = 0, // LoopCD-Hidden strength at coda entry (0: off)
 };
 /// A card's start ends within this and twice the slab's wait_ns; a rank that waits for it must wait longer.
 pub const card_start_s: u64 = 10 * 60;
@@ -238,20 +241,20 @@ pub const state = struct {
     pub const Move = extern struct { slot: u64, base: u64, from: u64, to: u64 };
 
     /// Rank 0, before a round: slot `slot`'s image and its extent's rows [from, to), HIP to card. No link traffic.
-    pub fn toCard(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, base: usize, from: usize, to: usize) anyerror!void {
-        _ = .{ s, e, cs, rings, slot, base, from, to };
+    pub fn toCard(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, base: usize, from: usize, to: usize, pass_rings: []const u64) anyerror!void {
+        _ = .{ s, e, cs, rings, slot, base, from, to, pass_rings };
         return error.NotBuilt;
     }
 
     /// Rank 0: the same, card to HIP and to rank 1 (Move, image, pieces). A copy: the card stays the owner.
-    pub fn toHip(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, base: usize, from: usize, to: usize) anyerror!void {
-        _ = .{ s, e, cs, rings, slot, base, from, to };
+    pub fn toHip(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, base: usize, from: usize, to: usize, pass_rings: []const u64) anyerror!void {
+        _ = .{ s, e, cs, rings, slot, base, from, to, pass_rings };
         return error.NotBuilt;
     }
 
     /// Rank 1's half of toHip: pulls Move (its slot must be `slot`), then the bytes, into its HIP state.
-    pub fn follow(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize) anyerror!void {
-        _ = .{ s, e, cs, rings, slot };
+    pub fn follow(s: *Side, e: *const prompt.Engine, cs: *const prompt.Caches, rings: []const u64, slot: usize, pass_rings: []const u64) anyerror!void {
+        _ = .{ s, e, cs, rings, slot, pass_rings };
         return error.NotBuilt;
     }
 };
@@ -271,6 +274,7 @@ pub const rounds = struct {
         eh: ?*prompt.EngramHost = null,
         taps: bool = true,
         loop_on: bool = false,
+        pass_rings: []const u64 = &.{},
     };
 
     /// Rank 0: describe, beforeRound, embeddings, publish, Link.begin, Card.queueRound, igpu.queue. Does not wait.

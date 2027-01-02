@@ -34,7 +34,7 @@ const kernels = [_]Kernel{
 };
 
 /// The DeepSeek-V4.1 card's kernels (zig/kernels/cuda/dsv41_card) and their flags: none of torch's defines.
-const card_kernels = [_][]const u8{ "dense", "mix", "attn", "index", "route", "link", "fill_mix", "fill_gemm", "fill_attn", "fill_link" };
+const card_kernels = [_][]const u8{ "dense", "mix", "attn", "index", "route", "link", "fill_mix", "fill_gemm", "fill_attn", "fill_link", "loop" };
 const card_flags = [_][]const u8{ "-O3", "--fmad=false", "--ftz=false", "-std=c++20" };
 
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.

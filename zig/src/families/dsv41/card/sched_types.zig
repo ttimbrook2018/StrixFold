@@ -66,8 +66,9 @@ pub const State = struct {
     ring: [layers]u64,
     /// The loop schedule's pass-1 rings (core layers 24..35), per slot.
     pass_ring: [slab.pass_layers]u64 = @splat(0),
-    /// The loop turn's anchor: the group's residual snapshot at the core's entry, per group.
+    /// The loop turn's anchor: the group's residual and pre-mix snapshot at the core's entry, per group.
     anchor: [slab.max_groups]u64 = @splat(0),
+    anchor_pre: [slab.max_groups]u64 = @splat(0),
     /// [pool layer][codes, scales, index keys, index scales]
     planes: [4][4]u64,
     /// raw kv, raw score of layers 2, 8, 14
@@ -81,6 +82,7 @@ pub const Kernel = enum {
     hc_site,
     hc_row,
     hc_coef,
+    hc_post,
     engram_gate,
     embed_init,
     glinear_k8,
@@ -96,6 +98,7 @@ pub const Kernel = enum {
     attn_score,
     attn_value,
     rope_qd,
+    rope_heads,
     index_score_t2,
     index_cand,
     index_select,
@@ -104,23 +107,31 @@ pub const Kernel = enum {
     gate_logits,
     route_parts,
     swiglu_rot,
+    swiglu,
     head_argmax,
     head_topk,
     head_finite,
     poll,
     publish,
     spans,
+    loop_lora_a,
+    loop_lora_b,
+    loop_entry_mid,
+    loop_entry_out,
+    loop_cd,
+    loop_reduce_add,
 
-    pub const Mod = enum { mix, dense, attn, index, route, link };
+    pub const Mod = enum { mix, dense, attn, index, route, link, loop };
 
     pub fn module(k: Kernel) Mod {
         return switch (k) {
-            .hc_site, .hc_row, .hc_coef, .engram_gate, .embed_init => .mix,
+            .hc_site, .hc_row, .hc_coef, .hc_post, .engram_gate, .embed_init => .mix,
             .glinear_k8, .glinear_k10, .glinear_k12, .glinear_k16, .glinear_pair_k8, .glinear_pair_k10, .glinear_pair_k12, .rot_many => .dense,
-            .q_kv_norm, .kv_store, .attn_score, .attn_value, .rope_qd => .attn,
+            .q_kv_norm, .kv_store, .attn_score, .attn_value, .rope_qd, .rope_heads => .attn,
             .index_score_t2, .index_cand, .index_select, .index_wts, .iota_vis => .index,
-            .gate_logits, .route_parts, .swiglu_rot, .head_argmax, .head_topk, .head_finite => .route,
+            .gate_logits, .route_parts, .swiglu_rot, .swiglu, .head_argmax, .head_topk, .head_finite => .route,
             .poll, .publish, .spans => .link,
+            .loop_lora_a, .loop_lora_b, .loop_entry_mid, .loop_entry_out, .loop_cd, .loop_reduce_add => .loop,
         };
     }
 
@@ -133,6 +144,36 @@ pub const Kernel = enum {
     }
 };
 pub const Kernels = std.EnumArray(Kernel, cuda.Function);
+
+/// The R5-A adapter's device tensors (the entry and the per-layer LoRA, the fp32 decode path)
+/// and the loop scratch: the entry's out [rows_max, D] bf16, mid [rows_max*4, 128] fp32,
+/// stat [rows_max*4, 4] fp32, and the LoRA's t [rows_max, 32] fp32.
+pub const Adapt = struct {
+    entry: struct { gs: u64, gm: u64, a: u64, b: u64 },
+    layers: [slab.layers]?Lora = @splat(null),
+    out: [slab.max_groups]u64,
+    mid: [slab.max_groups]u64,
+    stat: [slab.max_groups]u64,
+    t: [slab.max_groups]u64,
+};
+
+/// One core/coda layer's LoRA device tensors (the fp32 decode path; the fused bf16 path is M5+).
+pub const Lora = struct {
+    in_a: u64,   // the packed [wq_a.A | wkv.A] transposed: [2*rank, dim] f32
+    sh_a: u64,   // the packed [w1.A | w3.A] transposed: [2*rank, dim] f32
+    wq_a_b: u64, // [rank, q_lora] f32
+    wkv_b: u64,  // [rank, head_dim] f32
+    wq_b_a: u64, // [rank, wq_b.k] f32 (transposed)
+    wq_b_b: u64, // [rank, wq_b.n] f32
+    wo_a_a: u64, // [groups*rank, group_in] f32
+    wo_a_b: u64, // [groups*rank, o_rank] f32
+    wo_b_a: u64, // [rank, wo_b.k] f32 (transposed)
+    wo_b_b: u64, // [rank, D] f32
+    w1_b: u64,   // [rank, inter] f32
+    w3_b: u64,   // [rank, inter] f32
+    w2_a: u64,   // [rank, inter/world] f32 (transposed)
+    w2_b: u64,   // [rank, D] f32
+};
 
 /// A group's per-round values, int64 [rows_max] each, filled by the host (round.zig setGlue's formulas).
 pub const Glue = extern struct {

@@ -20,6 +20,9 @@ const Fake = struct {
     fn copyOut(_: ?*anyopaque, _: abi.DevicePtr, _: usize, _: abi.Stream) callconv(.c) abi.Result {
         return 0;
     }
+    fn copyDtoD(_: abi.DevicePtr, _: abi.DevicePtr, _: usize, _: abi.Stream) callconv(.c) abi.Result {
+        return 0;
+    }
     fn wait(_: abi.Stream, _: abi.Event, _: c_uint) callconv(.c) abi.Result {
         return 0;
     }
@@ -41,7 +44,7 @@ fn arg(comptime T: type, p: *anyopaque) *const T {
 /// The header's answer to a launch's first argument.
 fn allowed(k: sched.Kernel, p: *anyopaque) bool {
     return switch (k) {
-        .hc_site, .hc_row, .hc_coef => C.tf_ds_card_hc_ok(arg(C.tf_ds_card_hc_args, p)) != 0,
+        .hc_site, .hc_row, .hc_coef, .hc_post => C.tf_ds_card_hc_ok(arg(C.tf_ds_card_hc_args, p)) != 0,
         .engram_gate => C.tf_ds_card_engram_ok(arg(C.tf_ds_card_engram_args, p)) != 0,
         .embed_init => C.tf_ds_card_embed_ok(arg(C.tf_ds_card_embed_args, p)) != 0,
         .glinear_k8, .glinear_k10, .glinear_k12, .glinear_k16 => C.tf_ds_card_glinear_ok(arg(C.tf_ds_exl3_gargs, p)) != 0,
@@ -56,19 +59,26 @@ fn allowed(k: sched.Kernel, p: *anyopaque) bool {
         .kv_store => C.tf_ds_card_kv_store_args_ok(arg(C.tf_ds_card_kv_store_args, p)) != 0,
         .attn_score, .attn_value => C.tf_ds_card_attn_args_ok(arg(C.tf_ds_card_attn_args, p), Fake.span) != 0,
         .rope_qd => C.tf_ds_card_rope_qd_args_ok(arg(C.tf_ds_card_rope_qd_args, p)) != 0,
+        .rope_heads => C.tf_ds_card_rope_heads_args_ok(arg(C.tf_ds_card_rope_heads_args, p)) != 0,
         .index_score_t2 => C.tf_ds_card_index_ok(arg(C.tf_ds_card_index_args, p), 4) != 0,
         .index_cand => C.tf_ds_card_index_ok(arg(C.tf_ds_card_index_args, p), 0) != 0,
         .index_select => C.tf_ds_card_index_select_ok(arg(C.tf_ds_card_index_select_args, p)) != 0,
         .index_wts, .iota_vis => true, // no guard in the headers
         .gate_logits => C.tf_ds_card_gate_logits_ok(arg(C.tf_ds_card_gate_logits_args, p)) != 0,
         .route_parts => C.tf_ds_card_route_parts_ok(arg(C.tf_ds_card_route_parts_args, p)) != 0,
-        .swiglu_rot => C.tf_ds_card_swiglu_rot_ok(arg(C.tf_ds_card_swiglu_args, p)) != 0,
+        .swiglu_rot, .swiglu => C.tf_ds_card_swiglu_rot_ok(arg(C.tf_ds_card_swiglu_args, p)) != 0,
         .head_argmax => C.tf_ds_card_head_argmax_ok(arg(C.tf_ds_card_head_argmax_args, p)) != 0,
         .head_topk => C.tf_ds_card_head_topk_ok(arg(C.tf_ds_card_head_topk_args, p)) != 0,
         .head_finite => C.tf_ds_card_head_finite_ok(arg(C.tf_ds_card_head_finite_args, p)) != 0,
         .poll => C.tf_ds_card_poll_ok(arg(C.tf_ds_card_poll_args, p)) != 0,
         .publish => C.tf_ds_card_publish_ok(arg(C.tf_ds_card_publish_args, p)) != 0,
         .spans => C.tf_ds_card_spans_ok(arg(C.tf_ds_card_spans_args, p)) != 0,
+        .loop_lora_a => C.tf_ds_card_loop_lora_a_ok(arg(C.tf_ds_card_loop_lora_a_args, p)) != 0,
+        .loop_lora_b => C.tf_ds_card_loop_lora_b_ok(arg(C.tf_ds_card_loop_lora_b_args, p)) != 0,
+        .loop_entry_mid => C.tf_ds_card_loop_entry_mid_ok(arg(C.tf_ds_card_loop_entry_mid_args, p)) != 0,
+        .loop_entry_out => C.tf_ds_card_loop_entry_out_ok(arg(C.tf_ds_card_loop_entry_out_args, p)) != 0,
+        .loop_cd => C.tf_ds_card_loop_cd_ok(arg(C.tf_ds_card_loop_cd_args, p)) != 0,
+        .loop_reduce_add => C.tf_ds_card_loop_reduce_add_ok(arg(C.tf_ds_card_loop_reduce_add_args, p)) != 0,
     };
 }
 
@@ -128,6 +138,7 @@ const Rig = struct {
     fn init(r: *Rig, k2: i32) void {
         r.d.api.cuMemcpyHtoDAsync_v2 = Fake.copyIn;
         r.d.api.cuMemcpyDtoHAsync_v2 = Fake.copyOut;
+        r.d.api.cuMemcpyDtoDAsync_v2 = Fake.copyDtoD;
         r.d.api.cuStreamWaitEvent = Fake.wait;
         r.d.api.cuEventRecord = Fake.record;
         r.d.api.cuLaunchKernel = Fake.launch;
@@ -142,12 +153,25 @@ const Rig = struct {
                 x.* = p.take(@field(sizes, n));
             }
         };
-        inline for (.{ &s.st.ring, &s.st.raws, &s.st.cos, &s.st.sin }) |a| for (a) |*x| {
+        inline for (.{ &s.st.ring, &s.st.pass_ring, &s.st.anchor, &s.st.anchor_pre, &s.st.raws, &s.st.cos, &s.st.sin }) |a| for (a) |*x| {
             x.* = p.take(1 << 24);
         };
         for (&s.st.planes) |*a| for (a) |*x| {
             x.* = p.take(1 << 28);
         };
+        var adapt: sched.Adapt = .{
+            .entry = .{ .gs = p.take(4096), .gm = p.take(4096), .a = p.take(4096), .b = p.take(4096) },
+            .out = @splat(p.take(1 << 20)),
+            .mid = @splat(p.take(1 << 20)),
+            .stat = @splat(p.take(1 << 20)),
+            .t = @splat(p.take(1 << 20)),
+        };
+        for ([_]usize{ slab.pass_core0, slab.pass_core0 + slab.pass_layers }) |l| {
+            var lo: sched.Lora = undefined;
+            inline for (@typeInfo(sched.Lora).@"struct".field_names) |n| @field(lo, n) = p.take(4096);
+            adapt.layers[l] = lo;
+        }
+        s.adapt = adapt;
     }
 
     fn round(r: *Rig, d: *const slab.Desc) !void {
@@ -190,9 +214,18 @@ test "the kernels' guards take every launch of every round shape" {
             };
         };
     }
+    {
+        var d = desc(4, 2, 1, .argmax, 1024, 100, true);
+        d.loop = 1;
+        d.steps = slab.max_steps;
+        r.init(8);
+        r.s.cd_omega = 0.3;
+        try r.round(&d);
+    }
     for (std.enums.values(sched.Kernel)) |k| {
         errdefer std.debug.print("{t} never launched\n", .{k});
-        try t.expect(Fake.seen.get(k) > 0 or k == .spans); // (a state's copies: no part of a round)
+        // (spans and loop_reduce_add: a state's copies and TP2 delta add, no part of a round)
+        try t.expect(Fake.seen.get(k) > 0 or k == .spans or k == .loop_reduce_add);
     }
 }
 

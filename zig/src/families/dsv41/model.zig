@@ -1491,9 +1491,9 @@ pub const Model = struct {
 
     pub fn fillEitherLoop(m: *Model, on_card: bool, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool, loop_on: bool) !bool {
         if (!on_card) return m.fillChunkLoop(seq, start, n, replay, pre_read, loop_on);
-        if (loop_on and m.loop_resident != null) return error.CardLoopUnsupported;
+        if (loop_on and m.loop_resident != null and m.card != null and m.loop.adapterDir() == null and !m.loop.zero) return error.CardLoopUnsupported;
         const x = m.card_fill orelse return error.NoCard;
-        return x.run(m, seq, start, n, replay, pre_read);
+        return x.runLoop(m, seq, start, n, replay, pre_read, loop_on);
     }
 
     /// The prompt's chunk of n rows from position `start` (seq: the stream's ids through the chunk's end) through every
@@ -1754,6 +1754,47 @@ pub const Model = struct {
         // Entry has consumed the prelude anchor.
         if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
         std.mem.swap(u64, &ch.h, &ch.h_alt);
+    }
+
+    /// Decoder tail (layers 20..39, with layer 20's attention already queued by card/fill.zig) on the depth-2 loop schedule.
+    pub fn fillLoopTail(m: *Model, sh: *prompt.Shared, floor: usize) !void {
+        const e = &m.eng;
+        const c = e.c;
+        const ch = &m.ch;
+        const lp = &(m.loop_resident orelse return error.NoLoop);
+        const lx = loop_resident.CtxOf(lp);
+        const taps = m.dr != null;
+        const cd_on = lp.cdActive();
+        var anchor: LoopAnchor = .{};
+        const mid = c.layers / 2;
+        // Finish layer 20 (whose attention already ran beside card/link finish)
+        try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, mid));
+        try prompt.ffnMixes(e, ch, mid);
+        try prompt.moe(e, ch, mid);
+        try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, mid));
+        prompt.endLayer(ch);
+        // Layers 21..39: prelude tail, core pass 0, turn + entry, core pass 1 (+ LoRA), LoopCD, coda (+ LoRA)
+        var it = lp.visits(mid + 1, c.layers);
+        while (it.next()) |v| {
+            const li: usize = v.layer;
+            if (v.turn) try loopTurn(m, lp, ch, sh, &anchor, v.pass);
+            if (cd_on and v.pass == 0 and li == lp.coda[0]) {
+                if (ch.pending) {
+                    try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
+                    ch.pending = false;
+                }
+                try loop_ops.loopCd(&lp.k, e.s, ch.h, lp.anchor_h, ch.h, lp.cd_omega, ch.n * c.hc, c.hidden);
+            }
+            try prompt.attnMixes(e, ch, li);
+            if (taps and v.pass == 0) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+            const ring = if (v.pass == 0) m.ring_view[li] else (lp.passRing(li) orelse return error.LoopNoPassRing) + m.fill_slot * e.ringBytes();
+            try prompt.attentionLo(e, ch, &m.view, sh, li, ring, floor, false, v.lora, &lx);
+            if (ch.attn_world != 1) try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+            try prompt.ffnMixesWorld(e, ch, li, ch.attn_world);
+            try prompt.moeLora(e, ch, li, v.lora, &lx);
+            try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+            prompt.endLayer(ch);
+        }
     }
 
     /// A depth-2 prompt chunk: prelude, core pass 0, loop turn, core pass 1, and coda.
@@ -2346,8 +2387,8 @@ pub const Model = struct {
     }
 
     pub fn verifyLoop(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode, loop_on: bool) !void {
-        // EXPERIMENTAL(card-loop-m0): M0c tests the combination; M5 lifts this behind the capability check.
-        // if (loop_on and m.loop_resident != null and m.card != null) return error.CardLoopUnsupported;
+        // EXPERIMENTAL(card-loop-m0): M5 lifts the guard behind the capability (r5a adapter or zero mode).
+        if (loop_on and m.loop_resident != null and m.card != null and m.loop.adapterDir() == null and !m.loop.zero) return error.CardLoopUnsupported;
         return m.verifyRound(rows, absorb, read, head, loop_on) catch |err| if (m.card) |x| x.verifyFailed(m, err) else err;
     }
 

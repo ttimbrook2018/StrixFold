@@ -279,12 +279,12 @@ test "chunks on HIP and on the card in turn, resumes, copies, cancels, cut-ins, 
                     d.base[i] = @intCast(base[slot]);
                     d.pos[i] = @intCast(len[slot] + i);
                 }
-                for (&p.side, &p.cs, &p.hip) |*s, *cs, *h| try state.beforeRound(s, &p.e, cs, &h.rings, &d);
+                for (&p.side, &p.cs, &p.hip) |*s, *cs, *h| try state.beforeRound(s, &p.e, cs, &h.rings, &d, &[_]u64{});
                 for ([_]*const Mem{ &p.card, &alone }) |m| runRows(m, .both, slot, base[slot], len[slot], n, step);
                 len[slot] += n;
                 if (q.boolean()) continue;
                 // and the reply's state kept: HIP's again complete
-                for (&p.side, &p.cs, &p.hip, 0..) |*s, *cs, *h, rank| try state.beforeSave(s, &p.e, cs, &h.rings, slot, if (rank == 0) len[slot] else 0);
+                for (&p.side, &p.cs, &p.hip, 0..) |*s, *cs, *h, rank| try state.beforeSave(s, &p.e, cs, &h.rings, slot, if (rank == 0) len[slot] else 0, &[_]u64{});
             } else {
                 if (what == 2) {
                     // a cut-in ran since: fillBegin again on the pass's own slot
