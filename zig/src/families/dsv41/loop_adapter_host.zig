@@ -25,6 +25,7 @@ pub const Dims = struct {
     o_rank: usize = 1024,
     o_groups: usize = 8,
     inter: usize = 2304,
+    experts: usize = 384,
     layers: usize = 40,
     lora_rank: usize = 16,
     entry_rank: usize = 128,
@@ -107,6 +108,8 @@ pub const Meta = struct {
     entry_sha: []const u8,
     core_part: Part,
     coda_part: Part,
+    router_sha: ?[]const u8 = null,
+    router_layers: []const u32 = &.{},
 
     pub fn parse(arena: std.mem.Allocator, bytes: []const u8) !Meta {
         const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return error.LoopJson;
@@ -144,6 +147,15 @@ pub const Meta = struct {
             .entry_sha = try adapter_json.jsonSha(obj, "entry_sha256"),
             .core_part = try parsePart(arena, adapters.object, "core"),
             .coda_part = try parsePart(arena, adapters.object, "coda"),
+            .router_sha = if (obj.get("router_sha256")) |_| try adapter_json.jsonSha(obj, "router_sha256") else null,
+            .router_layers = if (obj.get("router_layers")) |rl| try adapter_json.jsonU32s(arena, rl) else if (obj.get("router_sha256") != null) blk: {
+                const cs_ = core_range[0];
+                const ce_ = core_range[1];
+                if (ce_ <= cs_) break :blk &.{};
+                const out = try arena.alloc(u32, ce_ - cs_);
+                for (out, 0..) |*dst, idx| dst.* = cs_ + @as(u32, @intCast(idx));
+                break :blk out;
+            } else &.{},
         };
     }
 
@@ -164,6 +176,14 @@ pub const Meta = struct {
         if (!sameLayers(self.coda_part.layers, ce, ce + self.coda.len)) return error.LoopCoreShape;
         try checkTargetSet(self.core_part.targets);
         try checkTargetSet(self.coda_part.targets);
+        if (self.router_sha != null) {
+            if (d.experts == 0 or self.router_layers.len == 0 or self.router_layers.len > max_layers) return error.LoopCoreShape;
+            const coda_end = ce + @as(u32, @intCast(self.coda.len));
+            for (self.router_layers, 0..) |layer, i| {
+                if (layer < cs or layer >= coda_end) return error.LoopCoreShape;
+                if (i > 0 and layer <= self.router_layers[i - 1]) return error.LoopCoreShape;
+            }
+        } else if (self.router_layers.len != 0) return error.LoopJson;
     }
 
     pub fn codaRange(self: *const Meta) [2]u32 {
@@ -217,6 +237,51 @@ pub fn digestOf(json: []const u8, sha: [3][64]u8) u64 {
     return std.mem.readInt(u64, digest[0..8], .little);
 }
 
+pub fn digestOfWithRouter(json: []const u8, sha: [3][64]u8, router_sha: ?[64]u8) u64 {
+    const rs = router_sha orelse return digestOf(json, sha);
+    var hasher = Sha256.init(.{});
+    hasher.update(json);
+    for (sha) |value| hasher.update(&value);
+    hasher.update(&rs);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.mem.readInt(u64, digest[0..8], .little);
+}
+
+pub const HostRouter = struct {
+    weight_delta: []const u8, // f32 [experts, dim]
+    bias_delta: []const u8, // f32 [experts]
+};
+
+/// Fold an optional pass-1 router FP32 delta into the base FP16 router weight and FP32 bias.
+/// Zero deltas preserve the exact base bit pattern (including -0.0).
+pub fn foldRouter(base_w_f16: []const u8, base_b_f32: []const u8, router: HostRouter, out_w_f16: []u8, out_b_f32: []u8) void {
+    const nw = base_w_f16.len / 2;
+    std.debug.assert(out_w_f16.len == base_w_f16.len and router.weight_delta.len == nw * 4);
+    for (0..nw) |i| {
+        const d: f32 = @bitCast(std.mem.readInt(u32, router.weight_delta[4 * i ..][0..4], .little));
+        if (d == 0.0) {
+            out_w_f16[2 * i] = base_w_f16[2 * i];
+            out_w_f16[2 * i + 1] = base_w_f16[2 * i + 1];
+        } else {
+            const h: f16 = @bitCast(std.mem.readInt(u16, base_w_f16[2 * i ..][0..2], .little));
+            const sum: f16 = @floatCast(@as(f32, @floatCast(h)) + d);
+            std.mem.writeInt(u16, out_w_f16[2 * i ..][0..2], @bitCast(sum), .little);
+        }
+    }
+    const nb = base_b_f32.len / 4;
+    std.debug.assert(out_b_f32.len == base_b_f32.len and router.bias_delta.len == nb * 4);
+    for (0..nb) |i| {
+        const d: f32 = @bitCast(std.mem.readInt(u32, router.bias_delta[4 * i ..][0..4], .little));
+        if (d == 0.0) {
+            @memcpy(out_b_f32[4 * i ..][0..4], base_b_f32[4 * i ..][0..4]);
+        } else {
+            const b: f32 = @bitCast(std.mem.readInt(u32, base_b_f32[4 * i ..][0..4], .little));
+            std.mem.writeInt(u32, out_b_f32[4 * i ..][0..4], @bitCast(b + d), .little);
+        }
+    }
+}
+
 pub const HostPair = struct {
     a: []const u8,
     b: []const u8,
@@ -258,6 +323,9 @@ pub const HostAdapter = struct {
     dims: Dims,
     entry: [4][]const u8,
     layers: [max_layers]?HostLayer = @splat(null),
+    router_file: ?st.File = null,
+    router_sha: ?[64]u8 = null,
+    routers: [max_layers]?HostRouter = @splat(null),
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, d: Dims) !HostAdapter {
         var self: HostAdapter = .{
@@ -274,6 +342,7 @@ pub const HostAdapter = struct {
         const arena = self.arena.allocator();
         var opened: usize = 0;
         errdefer {
+            if (self.router_file) |*rf| rf.close(io);
             for (self.files[0..opened]) |*file| file.close(io);
             self.arena.deinit();
         }
@@ -300,17 +369,57 @@ pub const HostAdapter = struct {
             self.sha[i] = hexSha(self.files[i].map.memory);
             if (!std.mem.eql(u8, &self.sha[i], expected_sha[i])) return error.LoopSha;
         }
-        self.digest = digestOf(self.json, self.sha);
+        if (self.meta.router_sha) |expected_rsha| {
+            const rpath = try std.fs.path.join(arena, &.{ dir, "router.safetensors" });
+            self.router_file = st.File.open(gpa, io, rpath) catch |err| switch (err) {
+                error.FileNotFound => return error.LoopIncompleteAdapter,
+                error.DuplicateField => return error.LoopDuplicateTensor,
+                else => return err,
+            };
+            const got_rsha = hexSha(self.router_file.?.map.memory);
+            if (!std.mem.eql(u8, &got_rsha, expected_rsha)) return error.LoopSha;
+            self.router_sha = got_rsha;
+        }
+        self.digest = digestOfWithRouter(self.json, self.sha, self.router_sha);
         try self.admitEntry(arena);
         try self.admitPart(arena, io, dir, "core", 1, &self.meta.core_part);
         try self.admitPart(arena, io, dir, "coda", 2, &self.meta.coda_part);
+        if (self.router_file != null) try self.admitRouter(arena);
         return self;
     }
 
     pub fn close(self: *HostAdapter, io: std.Io) void {
+        if (self.router_file) |*rf| rf.close(io);
         for (&self.files) |*file| file.close(io);
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    pub fn routerLayerCount(self: *const HostAdapter) usize {
+        var n: usize = 0;
+        for (self.routers) |r| if (r != null) {
+            n += 1;
+        };
+        return n;
+    }
+
+    fn admitRouter(self: *HostAdapter, arena: std.mem.Allocator) !void {
+        const rf = &self.router_file.?;
+        var expected: std.ArrayList([]const u8) = .empty;
+        for (self.meta.router_layers) |layer| {
+            try expected.append(arena, try std.fmt.allocPrint(arena, "blocks.{d}.ffn.gate.weight_delta", .{layer}));
+            try expected.append(arena, try std.fmt.allocPrint(arena, "blocks.{d}.ffn.gate.bias_delta", .{layer}));
+        }
+        try checkExactNames(rf, expected.items, .adapter, arena);
+        for (self.meta.router_layers) |layer| {
+            const w_name = try std.fmt.allocPrint(arena, "blocks.{d}.ffn.gate.weight_delta", .{layer});
+            const b_name = try std.fmt.allocPrint(arena, "blocks.{d}.ffn.gate.bias_delta", .{layer});
+            const wt = rf.get(w_name) orelse return error.LoopTarget;
+            const bt = rf.get(b_name) orelse return error.LoopTarget;
+            if (!wt.is(.f32, &.{ self.dims.experts, self.dims.dim })) return error.LoopShape;
+            if (!bt.is(.f32, &.{self.dims.experts})) return error.LoopShape;
+            self.routers[layer] = .{ .weight_delta = wt.bytes, .bias_delta = bt.bytes };
+        }
     }
 
     fn admitEntry(self: *HostAdapter, arena: std.mem.Allocator) !void {

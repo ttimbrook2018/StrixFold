@@ -16,6 +16,7 @@ pub const Plan = struct {
     layer: usize = 0,
     entry: usize = 0,
     bf16: usize = 0, // a layer's fused BF16 operands (Plan.weights includes lora_layers * bf16 when fused)
+    router_layer: usize = 0, // one layer's pre-folded pass-1 router (f16 weight + f32 bias, 256-aligned)
     weights: usize = 0,
     shared: usize = 0,
     rings: usize = 0,
@@ -154,6 +155,10 @@ pub fn regionLayout(c: *Carve, mode: Mode, d: Dims, world: usize, core_len: usiz
 }
 
 pub fn plan(mode: Mode, d: Dims, world: usize, core: [2]u32, coda: [2]u32, streams: usize, ring_bytes: usize, anchor_rows: usize, shared_bytes: usize, fused: bool) Plan {
+    return planWithRouter(mode, d, world, core, coda, streams, ring_bytes, anchor_rows, shared_bytes, fused, 0);
+}
+
+pub fn planWithRouter(mode: Mode, d: Dims, world: usize, core: [2]u32, coda: [2]u32, streams: usize, ring_bytes: usize, anchor_rows: usize, shared_bytes: usize, fused: bool, router_layers: usize) Plan {
     var p: Plan = .{};
     if (mode == .stock) return p;
     var lc: Carve = .{};
@@ -165,11 +170,12 @@ pub fn plan(mode: Mode, d: Dims, world: usize, core: [2]u32, coda: [2]u32, strea
     var bc: Carve = .{};
     _ = layerLayoutBf16(&bc, d, world);
     p.bf16 = bc.at;
+    p.router_layer = std.mem.alignForward(usize, d.experts * d.dim * 2, 256) + std.mem.alignForward(usize, d.experts * 4, 256);
     const core_len = core[1] - core[0];
     const lora_layers = core_len + (coda[1] - coda[0]);
     if (mode == .r5a) {
         // fused uploads both fp32 decode operands and transposed bf16 prompt GEMM operands.
-        p.weights = lora_layers * p.layer + p.entry + (if (fused) lora_layers * p.bf16 else 0);
+        p.weights = lora_layers * p.layer + p.entry + router_layers * p.router_layer + (if (fused) lora_layers * p.bf16 else 0);
         p.shared = shared_bytes;
     }
     var rc: Carve = .{};

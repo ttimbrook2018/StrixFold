@@ -293,6 +293,39 @@ test "pinned adapter opens and TP2 slices equal slices.json" {
     try testing.expectEqual(@as(usize, 512), checked);
 }
 
+test "foldRouter preserves exact base bits on zero delta and folds nonzero FP32 deltas" {
+    const base_w_bits = [_]u16{
+        @bitCast(@as(f16, 1.5)),
+        0x8000, // -0.0 in IEEE-754 f16
+        @bitCast(@as(f16, -2.25)),
+        @bitCast(@as(f16, 0.125)),
+    };
+    const delta_w = [_]f32{ 0.0, 0.0, 0.5, -0.125 };
+    const base_b = [_]f32{ 0.25, -0.0 };
+    const delta_b = [_]f32{ 0.75, 0.0 };
+    var out_w: [base_w_bits.len * 2]u8 = undefined;
+    var out_b: [base_b.len * 4]u8 = undefined;
+    host.foldRouter(
+        std.mem.sliceAsBytes(&base_w_bits),
+        std.mem.sliceAsBytes(&base_b),
+        .{ .weight_delta = std.mem.sliceAsBytes(&delta_w), .bias_delta = std.mem.sliceAsBytes(&delta_b) },
+        &out_w,
+        &out_b,
+    );
+    const got_w = std.mem.bytesAsSlice(u16, &out_w);
+    try testing.expectEqual(base_w_bits[0], got_w[0]);
+    try testing.expectEqual(base_w_bits[1], got_w[1]); // -0.0 bit-preserved
+    try testing.expectEqual(@as(u16, @bitCast(@as(f16, -1.75))), got_w[2]);
+    try testing.expectEqual(@as(u16, @bitCast(@as(f16, 0.0))), got_w[3]);
+    const got_b = std.mem.bytesAsSlice(u32, &out_b);
+    try testing.expectEqual(@as(u32, @bitCast(@as(f32, 1.0))), got_b[0]);
+    try testing.expectEqual(@as(u32, @bitCast(@as(f32, -0.0))), got_b[1]);
+    const sha: [3][64]u8 = @splat(@splat('a'));
+    try testing.expectEqual(host.digestOf("{}", sha), host.digestOfWithRouter("{}", sha, null));
+    const rsha: [64]u8 = @splat('b');
+    try testing.expect(host.digestOf("{}", sha) != host.digestOfWithRouter("{}", sha, rsha));
+}
+
 test "all host and reference declarations compile" {
     testing.refAllDecls(host);
     testing.refAllDecls(ref);

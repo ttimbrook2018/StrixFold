@@ -1855,17 +1855,19 @@ fn moeLo(e: *const Engine, ch: *Chunk, li: usize, l: *const loop_lora.Layer, lx:
     const sl = e.slots();
     if (two2d(e) != null) return error.LoopNeedsTp2;
     const shared_id = (lay.experts.count + 15) / 16 * 16;
+    const gate_w = if (l.gate_w != 0) l.gate_w else lay.gate_w;
+    const gate_b = if (l.gate_b != 0) l.gate_b else lay.gate_b;
     var kc: usize = 0;
     if (n <= tri.decode_rows) {
-        kc = try tri_norm.rowmmGate(e.t, ch.x, d, lay.gate_w, ch.gl, n, d, c.experts);
-        try tri_norm.route(e.t, ch.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
+        kc = try tri_norm.rowmmGate(e.t, ch.x, d, gate_w, ch.gl, n, d, c.experts);
+        try tri_norm.route(e.t, ch.gl, kc, gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     } else {
-        if (!try tri_norm.gateLogits(e.t, ch.x, lay.gate_w, ch.logits, n, d, c.experts)) {
+        if (!try tri_norm.gateLogits(e.t, ch.x, gate_w, ch.logits, n, d, c.experts)) {
             try e.ops.toF32(e.s, ch.x, ch.xf, n * d);
-            try e.ops.f16ToF32(e.s, lay.gate_w, ch.gate_f, c.experts * d);
+            try e.ops.f16ToF32(e.s, gate_w, ch.gate_f, c.experts * d);
             try e.blas.xwT(ch.xf, ch.gate_f, ch.logits, n, d, c.experts);
         }
-        try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
+        try tri_norm.route(e.t, ch.logits, 0, gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     }
     ch.route_in = if (n <= tri.decode_rows) ch.gl else ch.logits;
     ch.route_kc = kc;

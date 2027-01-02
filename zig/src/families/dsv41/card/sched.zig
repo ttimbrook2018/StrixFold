@@ -623,10 +623,12 @@ pub const Sched = struct {
         if (!glue.hcOk(&h)) return s.refuse(.hc_row);
         try s.go(.hc_row, k, .{ .x = glue.hcRowGrid(R) }, glue.mix_block, 0, .{h});
         cur.* = h.xo;
-        const t: glue.GateLogitsArgs = .{ .x = a.xF, .w = w.gate, .lg = a.lg, .xs = D, .rows = R };
+        const gate_w = if (lo) |lp| (if (lp.gate != 0) lp.gate else w.gate) else w.gate;
+        const gate_b = if (lo) |lp| (if (lp.bias != 0) lp.bias else w.bias) else w.bias;
+        const t: glue.GateLogitsArgs = .{ .x = a.xF, .w = gate_w, .lg = a.lg, .xs = D, .rows = R };
         if (!glue.gateLogitsOk(&t)) return s.refuse(.gate_logits);
         try s.go(.gate_logits, k, .{ .x = 384, .y = @intCast(@divTrunc(R + 3, 4)) }, glue.gate_logits_block, 0, .{t});
-        const r: glue.RoutePartsArgs = .{ .s = a.lg, .bias = w.bias, .pick = a.pick, .wts = a.wts, .scale = 1.5, .shared_id = 384, .ne = 384, .topk = slab.slots, .slots = slab.slots };
+        const r: glue.RoutePartsArgs = .{ .s = a.lg, .bias = gate_b, .pick = a.pick, .wts = a.wts, .scale = 1.5, .shared_id = 384, .ne = 384, .topk = slab.slots, .slots = slab.slots };
         if (!glue.routePartsOk(&r)) return s.refuse(.route_parts);
         try s.go(.route_parts, k, .{ .x = @intCast(R) }, glue.route_parts_block, 0, .{r});
         try s.publish(k, glue.publishX(s.place(d, k), si, a.xF, a.pick, a.wts));

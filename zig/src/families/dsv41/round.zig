@@ -1242,10 +1242,12 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lo: ?*const lo
     const c = e.c;
     const R = rd.r;
     const sl = e.slots();
-    const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
+    const gate_w = if (lo) |l| (if (l.gate_w != 0) l.gate_w else lay.gate_w) else lay.gate_w;
+    const gate_b = if (lo) |l| (if (l.gate_b != 0) l.gate_b else lay.gate_b) else lay.gate_b;
+    const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, gate_w, rd.gl, R, c.hidden, c.experts);
     // a loop LoRA visit skips the table's shared slot ; stock keeps the table's last entry
     const shared_id = if (lo != null) ((lay.experts.count + 15) / 16) * 16 else lay.experts.count - @intFromBool(lay.shared == null);
-    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, rd.pick, rd.mw, R, c.experts, sl);
+    try tri_norm.route(e.t, rd.gl, kc, gate_b, c.top_k, c.routed_scaling, shared_id, rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
     if (lo) |l| {
         // the shared expert with its LoRA into the loop's sh_out

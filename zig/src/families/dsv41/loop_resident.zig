@@ -33,6 +33,7 @@ pub fn dimsOf(c: *const Config) Dims {
         .o_rank = c.o_lora,
         .o_groups = c.o_groups,
         .inter = c.expert_width,
+        .experts = c.experts,
         .layers = c.layers,
         .lora_rank = 16,
         .entry_rank = 128,
@@ -379,7 +380,8 @@ pub fn upload(gpa: std.mem.Allocator, mode: Mode, host: ?*const HostAdapter, d: 
     if (!(cr[0] < cr[1] and cr[1] <= d.layers and coda[0] == cr[1] and coda[1] <= d.layers)) return error.LoopCoreShape;
     const core_len: usize = cr[1] - cr[0];
     const sh_bytes = if (mode == .r5a) (if (dev.layers) |layers| try sharedBytes(layers, cr, coda) else 0) else 0;
-    const p = plan(mode, d, sh.world, cr, coda, sh.streams, sh.ring_bytes, sh.anchor_rows, sh_bytes, sh.fused);
+    const router_layers: usize = if (mode == .r5a and dev.layers != null) (if (host) |h| h.routerLayerCount() else 0) else 0;
+    const p = loop_plan.planWithRouter(mode, d, sh.world, cr, coda, sh.streams, sh.ring_bytes, sh.anchor_rows, sh_bytes, sh.fused, router_layers);
     var l: Loop = .{
         .mode = mode,
         .core = cr,
@@ -443,6 +445,35 @@ pub fn upload(gpa: std.mem.Allocator, mode: Mode, host: ?*const HostAdapter, d: 
         }
         std.debug.assert(sc.at == p.shared);
         const e = entryLayout(&wc, d);
+        if (router_layers > 0) {
+            const lay_slice = dev.layers.?;
+            const w_bytes = d.experts * d.dim * 2;
+            const b_bytes = d.experts * 4;
+            const base_w = try gpa.alloc(u8, w_bytes);
+            defer gpa.free(base_w);
+            const base_b = try gpa.alloc(u8, b_bytes);
+            defer gpa.free(base_b);
+            const out_w = try gpa.alloc(u8, w_bytes);
+            defer gpa.free(out_w);
+            const out_b = try gpa.alloc(u8, b_bytes);
+            defer gpa.free(out_b);
+            var ri = cr[0];
+            while (ri < coda[1]) : (ri += 1) {
+                const hr = h.routers[ri] orelse continue;
+                const gw_dst = wc.take(w_bytes);
+                const gb_dst = wc.take(b_bytes);
+                try gpu.copyD2H(dev.d, base_w, lay_slice[ri].gate_w);
+                try gpu.copyD2H(dev.d, base_b, lay_slice[ri].gate_b);
+                loop_adapter.host.foldRouter(base_w, base_b, hr, out_w, out_b);
+                try put(dev.d, gw_dst, out_w);
+                try put(dev.d, gb_dst, out_b);
+                if (l.layers[ri]) |*ll| {
+                    ll.gate_w = gw_dst;
+                    ll.gate_b = gb_dst;
+                }
+            }
+            std.log.info("dsv41: loop pass-1 router pre-folded {d} layer(s) ({d} MiB)", .{ router_layers, (router_layers * p.router_layer) / (1 << 20) });
+        }
         std.debug.assert(wc.at == p.weights - fused_bytes);
         if (sh.fused) std.debug.assert(fc.at == fused_bytes);
         for ([4]u64{ e.gs, e.gm, e.a, e.b }, h.entry) |dst, src| try put(dev.d, dst, src);

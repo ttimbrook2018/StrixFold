@@ -447,6 +447,14 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
         const scr_group = @as(usize, slab.max_rows) * dims.dim * 2 + @as(usize, slab.max_rows) * dims.hc * dims.entry_rank * 4 +
             @as(usize, slab.max_rows) * dims.hc * 4 * 4 + @max(dims.o_groups, 2) * @as(usize, slab.max_rows) * r * 4;
         need_bytes += scr_group * slab.max_groups;
+        const router_n = h.routerLayerCount();
+        const router_w_bytes = dims.experts * dims.dim * 2;
+        const router_b_bytes = dims.experts * 4;
+        const router_w_aligned = std.mem.alignForward(usize, router_w_bytes, 256);
+        const router_b_aligned = std.mem.alignForward(usize, router_b_bytes, 256);
+        const router_stride = router_w_aligned + router_b_aligned;
+        const router0 = std.mem.alignForward(usize, need_bytes, 256);
+        if (router_n > 0) need_bytes = router0 + router_n * router_stride;
         var buf: cuda.DeviceBuffer = try .alloc(d, need_bytes);
         errdefer buf.free();
         try buf.upload(ent_gs, h.entry[0]);
@@ -464,6 +472,11 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
         defer gpa.free(pairbuf);
         const tbuf = try gpa.alloc(f32, @max(2 * r * dims.dim, r * @max(dims.groupIn(), inter / 2)));
         defer gpa.free(tbuf);
+        const rw_out = try gpa.alloc(u8, if (router_n > 0) router_w_bytes else 0);
+        defer gpa.free(rw_out);
+        const rb_out = try gpa.alloc(u8, if (router_n > 0) router_b_bytes else 0);
+        defer gpa.free(rb_out);
+        var router_idx: usize = 0;
         var li: usize = 0;
         while (li < slab.layers) : (li += 1) {
             if (h.layers[li] == null) continue; // the adapter's layers only (core + coda)
@@ -519,12 +532,28 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
             try buf.upload(w3_b - buf.ptr, std.mem.sliceAsBytes(w3.b));
             try putAF32T(&buf, w2_a, w2.a, w2.k, r, tbuf);
             try buf.upload(w2_b - buf.ptr, std.mem.sliceAsBytes(w2.b));
+            var gate_ptr: u64 = 0;
+            var bias_ptr: u64 = 0;
+            if (h.routers[li]) |hr| {
+                const gw_t = file.tensor(li, .gate_w) orelse return error.MissingTensor;
+                const gb_t = file.tensor(li, .gate_b) orelse return error.MissingTensor;
+                loop_adapter_host.foldRouter(file.bytesOf(gw_t), file.bytesOf(gb_t), hr, rw_out, rb_out);
+                const rbase = router0 + router_idx * router_stride;
+                try buf.upload(rbase, rw_out);
+                try buf.upload(rbase + router_w_aligned, rb_out);
+                gate_ptr = buf.ptr + rbase;
+                bias_ptr = buf.ptr + rbase + router_w_aligned;
+                router_idx += 1;
+            }
             adapt.layers[li] = .{
                 .in_a = in_a, .sh_a = sh_a, .wq_a_b = wq_a_b, .wkv_b = wkv_b,
                 .wq_b_a = wq_b_a, .wq_b_b = wq_b_b, .wo_a_a = wo_a_a, .wo_a_b = wo_a_b,
                 .wo_b_a = wo_b_a, .wo_b_b = wo_b_b, .w1_b = w1_b, .w3_b = w3_b,
-                .w2_a = w2_a, .w2_b = w2_b,
+                .w2_a = w2_a, .w2_b = w2_b, .gate = gate_ptr, .bias = bias_ptr,
             };
+        }
+        if (router_idx > 0) {
+            std.log.info("dsv41: card loop pass-1 router pre-folded {d} layer(s) ({d} MiB)", .{ router_idx, (router_idx * router_stride) / mib });
         }
         c.s.adapt = adapt;
         c.adapt_buf = buf;

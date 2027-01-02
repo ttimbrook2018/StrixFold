@@ -107,3 +107,14 @@ test "the loop visit schedule: prelude, core pass 0, core pass 1, coda" {
     while (it.next()) |v| : (n += 1) try std.testing.expect(v.lora == null);
     try std.testing.expectEqual(@as(usize, 52), n);
 }
+
+test "planWithRouter adds aligned pass-1 router bytes only when router_layers > 0" {
+    const lp = @import("loop_plan.zig");
+    const d: Dims = .{};
+    const ring = (128 + 16) * 512 * 2;
+    const p0 = lp.plan(.r5a, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, true);
+    const pr = lp.planWithRouter(.r5a, d, 2, default_core, .{ 36, 40 }, 4, ring, 2048, 0, true, 12);
+    try std.testing.expectEqual(@as(usize, 3932160 + 1536), pr.router_layer);
+    try std.testing.expectEqual(p0.weights + 12 * pr.router_layer, pr.weights);
+    try std.testing.expectEqual(p0.region, pr.region);
+}

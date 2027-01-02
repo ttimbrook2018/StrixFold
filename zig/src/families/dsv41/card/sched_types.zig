@@ -173,6 +173,8 @@ pub const Lora = struct {
     w3_b: u64,   // [rank, inter] f32
     w2_a: u64,   // [rank, inter/world] f32 (transposed)
     w2_b: u64,   // [rank, D] f32
+    gate: u64 = 0, // optional pre-folded pass-1 router weight: f16 [experts, D]
+    bias: u64 = 0, // optional pre-folded pass-1 router bias: f32 [experts]
 };
 
 /// A group's per-round values, int64 [rows_max] each, filled by the host (round.zig setGlue's formulas).

@@ -42,6 +42,9 @@ pub const Layer = struct {
     sh_down: weights.Linear = undefined,
     /// the fused BF16 operands (uploaded when fusedFromEnv(); zero when LORA_FP32=1).
     fused: Fused = .{},
+    /// optional pre-folded pass-1 MoE router weight (f16 [experts, D]) and bias (f32 [experts]); 0 uses base router.
+    gate_w: u64 = 0,
+    gate_b: u64 = 0,
 };
 
 /// The kernels and scratch a loop visit needs (loop_resident.Loop's fields, borrowed for one call).
