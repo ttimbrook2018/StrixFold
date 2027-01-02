@@ -62,8 +62,57 @@ pub const Sched = struct {
     /// null: the stock or zero schedule (no adapter).
     adapt: ?Adapt = null,
     cd_omega: f32 = 0,
+    /// Capture each round shape into a CUDA graph (link.cu reads Desc.epoch live when epoch == 0).
+    graphs_on: bool = false,
+    graph_fork: ?cuda.Event = null,
+    graph_join: ?cuda.Event = null,
+    graphs: [max_graphs]?GraphEntry = @splat(null),
+    graph_next: usize = 0,
+    graph_hits: u64 = 0,
+    graph_captures: u64 = 0,
+
+    pub const max_graphs = 32;
+    pub const GraphKey = struct {
+        groups: u32,
+        count: [slab.max_groups]u32,
+        start: [slab.max_groups]u32,
+        head: u32,
+        want: u32,
+        taps: u32,
+        engram: u32,
+        bucket: u32,
+        loop: u32,
+    };
+    pub const GraphEntry = struct {
+        key: GraphKey,
+        exec: cuda.graph.Exec,
+        launches: usize,
+        last: [slab.max_groups]u64,
+    };
 
     pub const Error = cuda.Error || error{ CardRefused, BadRound };
+
+    pub fn clearGraphs(s: *Sched) void {
+        for (&s.graphs) |*slot| {
+            if (slot.*) |*e| {
+                e.exec.deinit();
+                slot.* = null;
+            }
+        }
+        s.graph_next = 0;
+    }
+
+    pub fn deinitGraphs(s: *Sched) void {
+        s.clearGraphs();
+        if (s.graph_fork) |*e| {
+            e.deinit();
+            s.graph_fork = null;
+        }
+        if (s.graph_join) |*e| {
+            e.deinit();
+            s.graph_join = null;
+        }
+    }
 
     /// What the launches of a round need from its descriptor, checked before the first one.
     pub fn accepts(s: *const Sched, d: *const Desc, context: usize, pool: usize, slots: usize) bool {
@@ -87,6 +136,78 @@ pub const Sched = struct {
     }
 
     pub fn queue(s: *Sched, d: *const Desc) Error!void {
+        if (!s.graphs_on or s.broken != .no or (d.groups > 1 and (s.graph_fork == null or s.graph_join == null))) {
+            return s.queueDirect(d);
+        }
+        return s.queueGraph(d);
+    }
+
+    fn queueDirect(s: *Sched, d: *const Desc) Error!void {
+        for (0..d.groups) |k| s.out[k].fill(d, k);
+        return s.queueBody(d);
+    }
+
+    fn queueGraph(s: *Sched, d: *const Desc) Error!void {
+        const sp = spanOf(d);
+        if (sp <= 0 or sp > 17) return s.refuse(.attn_score);
+        for (0..d.groups) |k| s.out[k].fill(d, k);
+        const key: GraphKey = .{
+            .groups = d.groups,
+            .count = d.count,
+            .start = d.start,
+            .head = d.head,
+            .want = d.want,
+            .taps = d.taps,
+            .engram = d.engram,
+            .bucket = d.bucket,
+            .loop = d.loop,
+        };
+        const s0 = s.streams[0];
+        for (&s.graphs) |*slot| {
+            if (slot.*) |*e| {
+                if (std.meta.eql(e.key, key)) {
+                    try e.exec.launchOn(s0);
+                    s.launches = e.launches;
+                    s.last = e.last;
+                    s.graph_hits += 1;
+                    return;
+                }
+            }
+        }
+        var dg = d.*;
+        dg.epoch = 0; // link.cu reads Desc.epoch live from slab + TF_DS_CARD_DESC_OFF
+        try cuda.graph.beginCapture(s0, .thread_local);
+        var capturing = true;
+        errdefer if (capturing) {
+            if (cuda.graph.endCapture(s0)) |g_err| {
+                var gg = g_err;
+                gg.deinit();
+            } else |_| {}
+        };
+        if (d.groups > 1) {
+            try s.graph_fork.?.record(s0);
+            try s.streams[1].wait(s.graph_fork.?);
+        }
+        try s.queueBody(&dg);
+        if (d.groups > 1) {
+            try s.graph_join.?.record(s.streams[1]);
+            try s0.wait(s.graph_join.?);
+        }
+        var g = try cuda.graph.endCapture(s0);
+        capturing = false;
+        defer g.deinit();
+        var exec = try g.instantiate();
+        errdefer exec.deinit();
+        try exec.upload(s0);
+        try exec.launchOn(s0);
+        const idx = s.graph_next;
+        if (s.graphs[idx]) |*old_e| old_e.exec.deinit();
+        s.graphs[idx] = .{ .key = key, .exec = exec, .launches = s.launches, .last = s.last };
+        s.graph_next = (idx + 1) % max_graphs;
+        s.graph_captures += 1;
+    }
+
+    fn queueBody(s: *Sched, d: *const Desc) Error!void {
         s.launches = 0;
         const n: usize = d.groups;
         const head: slab.HeadOut = @fromBackingInt(d.head);
@@ -95,7 +216,6 @@ pub const Sched = struct {
             const a = &s.grp[k];
             const g = &s.streams[k];
             s.where = .{ .kernel = .embed_init, .group = k };
-            s.out[k].fill(d, k);
             try g.d.check(g.d.api.cuMemcpyHtoDAsync_v2(a.glue, &s.out[k], @sizeOf(Glue), g.handle), "cuMemcpyHtoDAsync");
             const e: glue.EmbedArgs = .{ .emb = s.slab_at + slab.emb_off, .ids = a.gl("row"), .h = a.h[1], .pre = a.pre[0], .rows = @intCast(d.count[k]) };
             if (!glue.embedOk(&e)) return s.refuse(.embed_init);

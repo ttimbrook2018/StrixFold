@@ -246,6 +246,7 @@ pub const Impl = struct {
             if (c.d.api.cuStreamSynchronize(x.handle) != 0) c.stray = true;
         }
         c.watch.next("the streams' end");
+        c.s.deinitGraphs();
         for (&c.s.stored) |*e| e.deinit();
         for (&c.s.streams) |*x| x.deinit();
         c.watch.next("the card's memory");
@@ -293,6 +294,12 @@ pub const Impl = struct {
         c.ran = false;
     }
 };
+
+fn cardGraphsEnv() bool {
+    if (std.c.getenv("TF_DS_CARD_GRAPHS")) |v| return std.mem.span(v).len > 0 and std.mem.span(v)[0] != '0';
+    if (std.c.getenv("TF_DS_GRAPHS")) |v| return std.mem.span(v).len > 0 and std.mem.span(v)[0] != '0';
+    return false;
+}
 
 fn need(comptime fmt: []const u8, args: anytype, err: anyerror) anyerror {
     std.log.err("dsv41: the card needs " ++ fmt, args);
@@ -569,6 +576,16 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     c.s.broken = .no;
     c.s.last = @splat(0);
     c.s.where = .{};
+    c.s.graphs = @splat(null);
+    c.s.graph_next = 0;
+    c.s.graph_hits = 0;
+    c.s.graph_captures = 0;
+    c.s.graph_fork = try .init(d, false);
+    errdefer if (c.s.graph_fork) |*e| { e.deinit(); c.s.graph_fork = null; };
+    c.s.graph_join = try .init(d, false);
+    errdefer if (c.s.graph_join) |*e| { e.deinit(); c.s.graph_join = null; };
+    c.s.graphs_on = cardGraphsEnv();
+    errdefer c.s.deinitGraphs();
 
     var name: [64]u8 = undefined;
     std.log.info("dsv41: card {s}: {d} MiB of weights, {d} of pools and rings, {d} of RoPE tables, {d} of scratch; {d} MiB free before, {d} after", .{ try c.ctx.name(&name), c.weights.len / mib, c.store.len / mib, c.rope.len / mib, c.scratch.len / mib, room.free / mib, (try c.ctx.memInfo()).free / mib });
@@ -585,10 +602,13 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
         checks.roundTrips(c, io) catch |err| return need("{d} flag round trips within the wait limit", .{checks.round_trips}, err);
         checks.replay(c) catch |err| return need("the start's rounds to agree and to be finite", .{}, err);
         try c.enter();
+        c.s.clearGraphs();
+        c.s.graph_hits = 0;
+        c.s.graph_captures = 0;
         try c.clear();
         mem.init(head.rank, head.wait_ns);
     }
-    std.log.info("dsv41: card open after {d:.1} s, {d:.1} of them for the weights read back", .{ seconds(io, t0), back_s });
+    std.log.info("dsv41: card open after {d:.1} s, {d:.1} of them for the weights read back (CUDA graphs: {s})", .{ seconds(io, t0), back_s, if (c.s.graphs_on) "on" else "off" });
     return c;
 }
 

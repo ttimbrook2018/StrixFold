@@ -10,6 +10,9 @@ static __device__ __forceinline__ uint64_t clock_ns() {
     asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
     return t;
 }
+static __device__ __forceinline__ uint32_t live_epoch(uint64_t slab, uint32_t e) {
+    return e ? e : peek(slab + TF_DS_CARD_DESC_OFF);
+}
 static __device__ __forceinline__ bool any_fault(uint64_t slab) {
     uint32_t w = 0;
     for (int i = 0; i < 4; ++i) w |= peek(slab + TF_DS_CARD_FAULT_OFF + 64 * i);
@@ -21,7 +24,7 @@ static __device__ void give_up(const tf_ds_card_poll_args& a, uint32_t state, ui
     if (atomicCAS(&gp<tf_ds_card_link_state>(a.state)->failed, 0u, state) != 0) return;
     const uint64_t line = a.slab + TF_DS_CARD_FAULT_OFF + 64 * (TF_DS_CARD_BY_CARD - 1);
     if (peek(line + offsetof(tf_ds_card_slab_fault, why))) return;
-    *gp<volatile uint32_t>(line + offsetof(tf_ds_card_slab_fault, epoch)) = a.epoch;
+    *gp<volatile uint32_t>(line + offsetof(tf_ds_card_slab_fault, epoch)) = live_epoch(a.slab, a.epoch);
     __threadfence_system();
     *gp<volatile uint32_t>(line + offsetof(tf_ds_card_slab_fault, why)) = (a.fault & ~255u) | why;
     __threadfence_system();
@@ -30,9 +33,10 @@ static __device__ void give_up(const tf_ds_card_poll_args& a, uint32_t state, ui
 // thread 0's: whether the flag came up in time
 static __device__ bool wait_flag(const tf_ds_card_poll_args& a) {
     if (*(volatile uint32_t*)&gp<tf_ds_card_link_state>(a.state)->failed) return false;
+    const uint32_t epoch = live_epoch(a.slab, a.epoch);
     const uint64_t t0 = clock_ns();
     for (uint32_t turn = 1;; ++turn) {
-        if (tf_ds_card_reached(peek(a.slab + a.flag), a.epoch)) {
+        if (tf_ds_card_reached(peek(a.slab + a.flag), epoch)) {
             __threadfence_system();
             return true;
         }
@@ -79,7 +83,7 @@ KERNEL tf_ds_card_publish(const tf_ds_card_publish_args a) {
         st->done[a.group] = 0;
         __threadfence_system();
     }
-    *gp<volatile uint32_t>(a.slab + a.flag) = a.epoch;
+    *gp<volatile uint32_t>(a.slab + a.flag) = live_epoch(a.slab, a.epoch);
     __threadfence_system();
 }
 
